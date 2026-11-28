@@ -100,8 +100,10 @@ const TOOLS = [
     type: 'function',
     name: TOOL_BOOKS,
     description:
-      'CLA books: treatises, commentaries and annotated texts. For depth, background and cross-checking, and as a '
-      + 'fallback when the primary database has nothing on a point that should exist. Returns passages numbered [Source N].',
+      'CLA books: the publisher\'s own treatises on company law (doctrines, concepts, governance, meetings, KMP, '
+      + 'share capital, compliance, disputes, finance and audit). Search them for depth and explanation of a doctrine or '
+      + 'concept and to cross-check, and as a fallback when the primary database has nothing on a point that should exist. '
+      + 'Returns passages numbered [Source N].',
     parameters: {
       type: 'object',
       properties: {

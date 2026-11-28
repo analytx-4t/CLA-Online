@@ -52,7 +52,7 @@ Then give ONE verdict:
 Rules:
 1. Be strict with statements of source. A passage on the same topic that does not state the claim does not support it. A provision number, percentage, amount, period or list in the claim must appear in the passage.
 2. Be fair to reasoning. A conclusion, an application of a definition to the question, or a sentence explaining how two provisions relate is SUPPORTED when it is consistent with the passages, even though no passage says it in those words. When unsure about reasoning, choose SUPPORTED.
-3. A claim about what a provision or definition says should cite the primary-law passage (type Legislation, Notification or Circular) when one states it: put that passage first in "sources", and leave out an article, book or paper that merely repeats it.
+3. A claim about what a provision or definition says should cite the primary-law passage (type Legislation, Notification or Circular) when one states it: put that passage first in "sources", and leave out an article or paper that merely repeats it. A Book passage that states or explains the same point stays in "sources" after the primary-law passage.
 4. A claim that a class of persons is a "category", "type" or "sub-set" of a statutorily defined term is UNSUPPORTED unless the statutory definition itself lists that class. The opposite claim (that such a class is a compliance category and falls within the definition only if a limb is met) is reasoning and is SUPPORTED when the definition does not list the class.
 5. Where two passages give different figures for the same thing and one is a later amendment or newer primary text, a claim using the older figure as the current position is NOT_CURRENT.
 5B. Wording a passage itself says was replaced is not support: the quoted words in "for the words 'X', the words 'Y' shall be substituted", and anything after "prior to substitution it read as". A claim that states X, or the earlier wording, as the law now is NOT_CURRENT. A claim may combine the current text of the instrument with a later amendment only by applying the amendment to that text (the amended words replace the old ones), never by stating both versions as if both applied.
@@ -263,9 +263,13 @@ function tidyAfterRemoval(text) {
 function applyVerification(answer, verdicts, results = []) {
   // Passage numbers of binding authority. Unknown when the passages carry no authority tier.
   const bindingNumbers = new Set((results || []).map((r, i) => (BINDING_TIERS.has(r && r.authority_tier) ? i + 1 : null)).filter(Boolean));
+  // CLA books are the publisher's own treatises: one that supports a claim stays cited after
+  // the binding authority instead of being dropped from the answer's sources.
+  const bookNumbers = new Set((results || []).map((r, i) => (r && (r.is_book || r.authority_tier === 'book') ? i + 1 : null)).filter(Boolean));
   const preferBinding = (numbers) => {
     const binding = numbers.filter((n) => bindingNumbers.has(n));
-    return binding.length ? binding : numbers;
+    if (!binding.length) return numbers;
+    return [...binding, ...numbers.filter((n) => bookNumbers.has(n) && !binding.includes(n))];
   };
   const stats = {
     claims: verdicts.length, supported: 0, reattributed: 0, removed: 0, removedSentences: [],

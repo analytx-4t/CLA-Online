@@ -502,9 +502,9 @@ def search_pinecone_books(query_vec, top_k=8):
 
 # Candidates handed to the reranker, per kind of source, in order of legal authority:
 # the Act / Rules / Regulations, then notifications and circulars (where amendments live),
-# then case law, then editorial material. Articles and books fill what is left.
+# then case law, then editorial material (commentary and the CLA books). Articles fill what is left.
 PRIMARY_LAW_TOP_K = 12
-CANDIDATE_POOL_SIZE = 45
+CANDIDATE_POOL_SIZE = 48
 CANDIDATE_POOL_QUOTAS = (
     ("legislation", 12),
     ("notification_circular", 10),
@@ -512,7 +512,7 @@ CANDIDATE_POOL_QUOTAS = (
     ("commentary", 5),
     ("article", 5),
     ("procedure_query", 4),
-    ("book", 3),
+    ("book", 6),
 )
 
 

@@ -4,7 +4,7 @@
  * Decides how much a retrieved passage counts and whether it is current law.
  *
  *   authority  Act / Rules / Regulations > notification > circular > case law >
- *              commentary / procedure > regulator papers > expert queries > articles > books
+ *              commentary / CLA books / procedure > regulator papers > expert queries > articles
  *   currency   a passage from, or about, an instrument that has since been replaced is not
  *              current law; nor is an article written before the governing instrument existed
  *
@@ -52,8 +52,10 @@ const TIERS = {
     rank: 9, bonus: -0.05, cap: 2, binding: false,
     label: 'Article: opinion, not binding, and may be out of date. Never take the wording, numbers or thresholds of a provision from it.',
   },
+  // The CLA books are the publisher's own treatises (Dr. Chandratre's series): editorial like
+  // commentary, so they rank with it rather than below articles and expert queries.
   book: {
-    rank: 10, bonus: -0.08, cap: 1, binding: false,
+    rank: 5, bonus: 0, cap: 3, binding: false,
     label: 'Book: editorial and undated; its edition may predate the current law. Never take the wording, numbers or thresholds of a provision from it.',
   },
 };
