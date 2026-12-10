@@ -32,7 +32,7 @@ const { verifyAnswer } = require('./answerVerifier');
 const { runReasoningAgent, splitAtSources } = require('./reasoningAgent');
 const { condenseIfLong } = require('./answerCondenser');
 const { renderCitationPage, renderCitationNotFound } = require('./citationPage');
-const { checkBookPdf, presignBookPdf } = require('./bookPdf');
+const { checkBookPdf, bookPdfUrl, sendLocalBook } = require('./bookPdf');
 const { normalizeLegalQuery } = require('./legalQueryNormalizer');
 const { Server } = require('socket.io');
 
@@ -1263,6 +1263,22 @@ async function startServer() {
         return;
       }
 
+      // The book PDFs are kept on this server (books/ folder) and sent with range support.
+      if (path.startsWith('/api/book-file/') && (req.method === 'GET' || req.method === 'HEAD')) {
+        try {
+          const name = decodeURIComponent(path.slice('/api/book-file/'.length));
+          if (!sendLocalBook(req, res, name)) {
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            res.end('Book PDF not found');
+          }
+        } catch (bookErr) {
+          console.error('[Book File] Error:', bookErr.message);
+          if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('Unable to read the book PDF');
+        }
+        return;
+      }
+
       if ((path === '/api/view-pdf' || path === '/api/pdf') && req.method === 'GET') {
         try {
           const urlParsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -1273,13 +1289,13 @@ async function startServer() {
 
           const pdf = await checkBookPdf(fileName);
           if (pdf.available) {
-            const presignedUrl = await presignBookPdf(pdf.key);
-            res.writeHead(302, { 'Location': `${presignedUrl}#page=${page}` });
+            const fileUrl = await bookPdfUrl(pdf);
+            res.writeHead(302, { 'Location': `${fileUrl}#page=${page}` });
             res.end();
             return;
           }
 
-          // The PDF cannot be served (missing file or S3 credentials): show the same book
+          // The PDF cannot be served (not in books/ and not in S3): show the same book
           // page as text instead of an S3 error.
           console.warn(`[PDF Endpoint] PDF unavailable for "${fileName}" (${pdf.reason}). Falling back to the book page text view.`);
           const fallbackParams = new URLSearchParams({ sourceTable: 'CLA Books', file: fileName, page });

@@ -114,3 +114,6 @@ embedding/.index_hosts.json
 *.sqlite3
 session_code.txt
 scratch/
+
+# Book PDFs are served from this folder on the server; copied there at deploy time, not kept in git
+books/*.pdf
