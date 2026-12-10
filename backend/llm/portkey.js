@@ -13,13 +13,75 @@ const { buildPortkeyMetadata, buildPortkeyRequestContextOptions } = require('./m
 const { tracePortkeyLLMCall } = require('../langsmith');
 const { getDB } = require('../mongoClient');
 
-if (!process.env.PORTKEY_API_KEY) {
+// LLM_ROUTING: 'portkey' (always Portkey), 'direct' (always the provider's own API with its
+// own key) or 'auto' (default: Portkey, but when Portkey rejects its own API key the call is
+// sent straight to the provider, and Portkey is retried again after a cool-down).
+const LLM_ROUTING = String(process.env.LLM_ROUTING || 'auto').toLowerCase();
+const PORTKEY_RETRY_AFTER_MS = 10 * 60 * 1000;
+let portkeyAuthFailedAt = 0;
+
+if (!process.env.PORTKEY_API_KEY && LLM_ROUTING === 'portkey') {
   throw new Error('PORTKEY_API_KEY is not configured.');
 }
 
-const portkey = new Portkey({
+const portkey = process.env.PORTKEY_API_KEY ? new Portkey({
   apiKey: process.env.PORTKEY_API_KEY,
-});
+}) : null;
+
+// OpenAI-compatible endpoints of each provider, used when a call does not go through Portkey.
+const DIRECT_ENDPOINTS = {
+  openai: { baseURL: undefined, keyEnv: 'OPENAI_API_KEY' },
+  deepseek: { baseURL: 'https://api.deepseek.com', keyEnv: 'DEEPSEEK_API_KEY' },
+  groq: { baseURL: 'https://api.groq.com/openai/v1', keyEnv: 'GROQ_API_KEY' },
+  gemini: { baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/', keyEnv: 'GEMINI_API_KEY' },
+};
+const directClients = {};
+
+function getDirectClient(provider) {
+  const endpoint = DIRECT_ENDPOINTS[provider];
+  if (!endpoint) throw new Error(`No direct API is configured for provider: ${provider}`);
+  const apiKey = process.env[endpoint.keyEnv];
+  if (!apiKey) throw new Error(`${endpoint.keyEnv} is not configured, so ${provider} cannot be called directly.`);
+  if (!directClients[provider]) {
+    const OpenAI = require('openai');
+    const Client = OpenAI.default || OpenAI;
+    directClients[provider] = new Client({ apiKey, ...(endpoint.baseURL ? { baseURL: endpoint.baseURL } : {}), timeout: 300000, maxRetries: 2 });
+  }
+  return directClients[provider];
+}
+
+function isPortkeyAuthError(error) {
+  const status = error?.status || error?.statusCode || error?.response?.status;
+  const message = String(error?.message || '');
+  return (status === 401 || status === 403) && /portkey/i.test(message) ||
+    /Portkey Error: Invalid API Key/i.test(message);
+}
+
+function useDirectRouting() {
+  if (LLM_ROUTING === 'direct' || !portkey) return true;
+  if (LLM_ROUTING === 'portkey') return false;
+  return Boolean(portkeyAuthFailedAt) && Date.now() - portkeyAuthFailedAt < PORTKEY_RETRY_AFTER_MS;
+}
+
+/**
+ * Runs viaPortkey(), or viaDirect() when Portkey is bypassed. In 'auto' mode a Portkey
+ * authentication failure is retried once directly and Portkey is skipped for a while.
+ */
+async function routeCall(viaPortkey, viaDirect) {
+  if (useDirectRouting()) return viaDirect();
+  try {
+    const result = await viaPortkey();
+    portkeyAuthFailedAt = 0;
+    return result;
+  } catch (error) {
+    if (LLM_ROUTING !== 'auto' || !isPortkeyAuthError(error)) throw error;
+    if (!portkeyAuthFailedAt) {
+      console.warn(`[LLM Routing] Portkey rejected its API key (${error.message}); sending LLM calls directly to the providers.`);
+    }
+    portkeyAuthFailedAt = Date.now();
+    return viaDirect();
+  }
+}
 
 async function persistPortkeyExecutionLog({
   provider,
@@ -117,12 +179,15 @@ function getPortkeyModel(provider, model) {
     );
   }
 
-  let actualModel = model;
-  if (provider === 'deepseek' && (model === 'deepseek-v4-pro' || model === 'deepseek-v4-flash' || model === 'deepseek-pro')) {
-    actualModel = 'deepseek-chat';
-  }
+  return `${providerSlug}/${getProviderModel(provider, model)}`;
+}
 
-  return `${providerSlug}/${actualModel}`;
+// The model name the provider itself is called with (the same one Portkey forwards).
+function getProviderModel(provider, model) {
+  if (provider === 'deepseek' && (model === 'deepseek-v4-pro' || model === 'deepseek-v4-flash' || model === 'deepseek-pro')) {
+    return 'deepseek-chat';
+  }
+  return model;
 }
 
 async function executeChatCompletionDirect({
@@ -186,25 +251,28 @@ async function executeChatCompletionDirect({
           call: async () => {
             const reasoningModel = isOpenAIReasoningModel(model);
             const tokenLimitField = reasoningModel ? 'max_completion_tokens' : 'max_tokens';
-            return portkey.chat.completions.create(
-              {
-                model: portkeyModel,
-                messages: finalMessages,
-                // gpt-5 / o-series only accept the default temperature (1) —
-                // omit the field entirely rather than send an unsupported value.
-                ...(reasoningModel ? {} : { temperature }),
-                [tokenLimitField]: maxTokens,
-                // Without this, gpt-5 defaults to a much higher internal reasoning
-                // budget and can burn the entire maxTokens allowance on hidden
-                // reasoning before emitting any visible content — confirmed live,
-                // reasoning_tokens dropped from ~4200 to ~1000 on an identical
-                // prompt once this was set, leaving reliable headroom for output.
-                ...(reasoningModel ? { reasoning_effort: 'low' } : {}),
-              },
-              {
-                ...(requestContextTraceId ? { traceId: requestContextTraceId } : {}),
-                metadata: buildPortkeyMetadata(requestContextMetadata),
-              }
+            const body = {
+              messages: finalMessages,
+              // gpt-5 / o-series only accept the default temperature (1) —
+              // omit the field entirely rather than send an unsupported value.
+              ...(reasoningModel ? {} : { temperature }),
+              [tokenLimitField]: maxTokens,
+              // Without this, gpt-5 defaults to a much higher internal reasoning
+              // budget and can burn the entire maxTokens allowance on hidden
+              // reasoning before emitting any visible content — confirmed live,
+              // reasoning_tokens dropped from ~4200 to ~1000 on an identical
+              // prompt once this was set, leaving reliable headroom for output.
+              ...(reasoningModel ? { reasoning_effort: 'low' } : {}),
+            };
+            return routeCall(
+              () => portkey.chat.completions.create(
+                { model: portkeyModel, ...body },
+                {
+                  ...(requestContextTraceId ? { traceId: requestContextTraceId } : {}),
+                  metadata: buildPortkeyMetadata(requestContextMetadata),
+                }
+              ),
+              () => getDirectClient(provider).chat.completions.create({ model: getProviderModel(provider, model), ...body })
             );
           },
         },
@@ -350,9 +418,8 @@ async function executeResponseDirect({
           messages: input,
           metadata,
           requestContext,
-          call: async () => portkey.responses.create(
-            {
-              model: portkeyModel,
+          call: async () => {
+            const body = {
               instructions,
               input,
               ...(Array.isArray(tools) && tools.length ? { tools } : {}),
@@ -360,12 +427,18 @@ async function executeResponseDirect({
               ...(reasoningModel ? { reasoning: { effort }, include: ['reasoning.encrypted_content'] } : {}),
               max_output_tokens: maxOutputTokens,
               store: false,
-            },
-            {
-              ...(requestContextTraceId ? { traceId: requestContextTraceId } : {}),
-              metadata: buildPortkeyMetadata(requestContextMetadata),
-            }
-          ),
+            };
+            return routeCall(
+              () => portkey.responses.create(
+                { model: portkeyModel, ...body },
+                {
+                  ...(requestContextTraceId ? { traceId: requestContextTraceId } : {}),
+                  metadata: buildPortkeyMetadata(requestContextMetadata),
+                }
+              ),
+              () => getDirectClient(provider).responses.create({ model, ...body })
+            );
+          },
         },
         { metadata: requestMetadata }
       );
@@ -430,6 +503,8 @@ async function createFallbackChatCompletion({
 module.exports = {
   portkey,
   getPortkeyModel,
+  getProviderModel,
+  isPortkeyAuthError,
   isOpenAIReasoningModel,
   executeChatCompletionDirect,
   executeResponseDirect,
