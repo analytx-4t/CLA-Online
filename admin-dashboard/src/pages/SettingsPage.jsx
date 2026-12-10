@@ -115,7 +115,13 @@ export default function SettingsPage() {
           </SectionCard>
 
           <SectionCard icon={Network} title="LLM Gateway" subtitle="Portkey routing &amp; reliability configuration">
-            <Row label="Gateway" value={data.gateway.portkeyConfigured ? 'Connected' : 'Not configured'} tone={data.gateway.portkeyConfigured ? 'success' : 'neutral'} />
+            <Row
+              label="Gateway"
+              value={data.gateway.routing?.activeRoute === 'direct'
+                ? (data.gateway.routing?.portkeyKeyRejectedAt ? 'Bypassed: Portkey key rejected, calling providers directly' : 'Bypassed: calling providers directly')
+                : (data.gateway.portkeyConfigured ? 'Connected' : 'Not configured')}
+              tone={data.gateway.routing?.activeRoute === 'direct' ? 'warning' : (data.gateway.portkeyConfigured ? 'success' : 'neutral')}
+            />
             <Row label="Primary config" value={data.gateway.configId || 'Not set'} />
             <Row label="Retry config" value={data.gateway.retryConfigId || 'Not set'} />
             <Row label="Reliability config" value={data.gateway.reliabilityConfigId || 'Not set'} />

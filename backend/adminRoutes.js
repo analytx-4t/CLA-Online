@@ -266,9 +266,12 @@ async function handleAdminRoutes(req, res, db) {
       const numericFields = ['faithfulness', 'answerRelevancy', 'contextPrecision', 'contextRecall', 'piiLeakage'];
       const averages = {};
 
+      // Same rule as /api/admin/ragas/stats: only evaluations whose metrics were calculated.
+      // A skipped evaluation stores null scores, and Number(null) is 0, so it must not count.
       numericFields.forEach((field) => {
         const values = evaluations
-          .filter(item => item.evaluationStatus === 'completed')
+          .filter(item => item.evaluationStatus === 'completed' && item.metricsCalculated !== false && item.faithfulness != null)
+          .filter(item => item[field] !== null && item[field] !== undefined && item[field] !== '')
           .map(item => Number(item[field]))
           .filter((value) => Number.isFinite(value));
 
@@ -311,6 +314,8 @@ async function handleAdminRoutes(req, res, db) {
         },
         gateway: {
           portkeyConfigured: Boolean(process.env.PORTKEY_API_KEY),
+          // 'direct' while Portkey rejects its API key and calls go to the providers' own APIs.
+          routing: require('./llm/portkey').getRoutingStatus(),
           configId: process.env.PORTKEY_CONFIG_ID || null,
           retryConfigId: process.env.PORTKEY_RETRY_CONFIG_ID || null,
           reliabilityConfigId: process.env.PORTKEY_RELIABILITY_CONFIG_ID || null,
@@ -323,7 +328,8 @@ async function handleAdminRoutes(req, res, db) {
         },
         guardrails: {
           active: true,
-          mode: 'LLM classification (Groq) with regex fallback chain',
+          // guardrails.js classifies with the default provider/model (see its getLLMProvider call).
+          mode: `LLM classification (${llmSettings.DEFAULT_LLM_PROVIDER || 'deepseek'} / ${llmSettings.DEFAULT_LLM_MODEL || 'deepseek-v4-pro'}) with regex fallback chain`,
         },
         evaluation: {
           onlineEvaluationEnabled: await getEvaluationToggle(db),

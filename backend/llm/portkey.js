@@ -63,6 +63,16 @@ function useDirectRouting() {
   return Boolean(portkeyAuthFailedAt) && Date.now() - portkeyAuthFailedAt < PORTKEY_RETRY_AFTER_MS;
 }
 
+/** Which route LLM calls take right now, for the admin Settings page. */
+function getRoutingStatus() {
+  const direct = useDirectRouting();
+  return {
+    mode: LLM_ROUTING,
+    activeRoute: direct ? 'direct' : 'portkey',
+    portkeyKeyRejectedAt: portkeyAuthFailedAt ? new Date(portkeyAuthFailedAt).toISOString() : null,
+  };
+}
+
 /**
  * Runs viaPortkey(), or viaDirect() when Portkey is bypassed. In 'auto' mode a Portkey
  * authentication failure is retried once directly and Portkey is skipped for a while.
@@ -505,6 +515,7 @@ module.exports = {
   getPortkeyModel,
   getProviderModel,
   isPortkeyAuthError,
+  getRoutingStatus,
   isOpenAIReasoningModel,
   executeChatCompletionDirect,
   executeResponseDirect,
