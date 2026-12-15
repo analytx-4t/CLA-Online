@@ -28,6 +28,29 @@ const { answerToDocx, answerToPrintHtml, exportFileName } = require('./answerExp
 const ATTACHMENTS_ENABLED = String(process.env.ATTACHMENTS_ENABLED || 'false').toLowerCase() === 'true';
 // How far a reader may page away from the cited page in the book viewer.
 const BOOK_PAGE_WINDOW = Number(process.env.BOOK_PAGE_WINDOW || 2);
+
+// The viewer only ever shows a few pages around a citation; a visitor asking for far more
+// distinct pages than reading answers needs is copying the book, and is refused for a while.
+const BOOK_PAGE_LIMIT = Number(process.env.BOOK_PAGE_LIMIT || 80);
+const BOOK_PAGE_PERIOD_MS = 60 * 60 * 1000;
+const pageRequests = new Map();
+function visitorOf(req) {
+  const forwarded = String((req.headers && req.headers['x-forwarded-for']) || '').split(',')[0].trim();
+  return forwarded || (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+function allowBookPage(req, pageKey, now = Date.now()) {
+  const visitor = visitorOf(req);
+  let entry = pageRequests.get(visitor);
+  if (!entry || now - entry.since > BOOK_PAGE_PERIOD_MS) {
+    entry = { since: now, pages: new Set() };
+    pageRequests.set(visitor, entry);
+    if (pageRequests.size > 5000) pageRequests.delete(pageRequests.keys().next().value);
+  }
+  if (entry.pages.has(pageKey)) return true;
+  if (entry.pages.size >= BOOK_PAGE_LIMIT) return false;
+  entry.pages.add(pageKey);
+  return true;
+}
 const BOOK_IMAGE_CACHE_SIZE = 60;
 
 const EXAMPLE_QUESTIONS = [
@@ -348,6 +371,10 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
 
       const cited = Math.max(1, parseInt(params.get('cited') || params.get('page') || '1', 10) || 1);
       const page = clampPage(params.get('page'), cited, total);
+      if (!allowBookPage(req, `${fileName}|${page}`)) {
+        sendJson(res, 429, { error: 'Too many book pages requested. Please try again later.' });
+        return true;
+      }
       const key = `${fileName}|${page}|${query}`;
       let rendered = imageCache.get(key);
       if (!rendered) {
