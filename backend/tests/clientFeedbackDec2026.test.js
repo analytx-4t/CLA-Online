@@ -87,3 +87,15 @@ test('repeat questions share a cache key; chats get a readable provisional title
   assert.equal(cacheKey('What is a Rights Issue?'), cacheKey('what is a rights issue'));
   assert.equal(provisionalTitle('What is a rights issue?'), 'What is a rights issue');
 });
+
+test('an unnumbered chunk cited only beside one section of the same Act joins that section; marker runs are tidied', () => {
+  const chunks = [
+    { embedding_id: 'L|7|1', source_table: 'Legislation', record_id: 7, doc_title: 'Companies Act 2013', chunk_body: '(2) Special notice under section 115 shall be required of any resolution to remove a director and the director concerned shall be entitled to be heard on the resolution at the meeting.', backend_relevance_score: 0.6 },
+    { embedding_id: 'L|7|2', source_table: 'Legislation', record_id: 7, doc_title: 'Companies Act 2013', chunk_body: '169. Removal of directors. (1) A company may, by ordinary resolution, remove a director before the expiry of the period of his office after giving him a reasonable opportunity of being heard.', backend_relevance_score: 0.7 },
+    { embedding_id: 'N|3|1', source_table: 'Notifications', record_id: 3, doc_title: 'Notification on director removal', chunk_body: 'A notification about director removal and the special notice requirement.', backend_relevance_score: 0.5 },
+  ];
+  const draft = 'Section 169 permits removal of a director by ordinary resolution after special notice and a reasonable opportunity of being heard [Source 1][Source 2]. A notification on director removal sets out the special notice requirement [3] [3].';
+  const { answer, sources } = finalizeAnswer(draft, chunks);
+  assert.deepEqual(sources.map((s) => s.title).filter((t) => /Companies Act/.test(t)), ['Companies Act 2013, Section 169']);
+  assert.ok(!/\]\s+\[/.test(answer), answer);
+});

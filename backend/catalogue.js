@@ -72,8 +72,8 @@ function detectCatalogueIntent(question, now = new Date()) {
     const range = month ? monthRange(month[1], month[2]) : relativeRange(q, now);
     if (range && (LIST_WORDS.test(q) || month)) {
       const tables = [];
-      if (/\bnotif/i.test(q)) tables.push('Notifications');
-      if (/\bcircular/i.test(q)) tables.push('Circular');
+      if (/\bnotifications?\b/i.test(q)) tables.push('Notifications');
+      if (/\bcirculars?\b/i.test(q)) tables.push('Circular');
       return {
         kind: 'period',
         label: range.label,

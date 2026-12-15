@@ -173,6 +173,30 @@ function pinpointFromSentences(chunks, markerPlan, answer) {
     if (numbered && !new RegExp(`(?:^|[^0-9])${number}(?![0-9])`).test(body)) continue;
     chunks[idx] = { ...chunks[idx], pinpoint_provision: provision };
   }
+
+  // A chunk still without a provision that is only ever cited alongside one provision of the
+  // same instrument ("... section 169 ... [5][7]", where [7] is Section 169 of that chapter)
+  // is cited for that provision: it joins it rather than listing the bare Act a second time.
+  const partners = new Map();
+  for (const marker of markerPlan) {
+    for (const idx of marker.chunkIndices) {
+      const r = chunks[idx];
+      if (!r || !isLegislation(r) || provisionOf(r)) continue;
+      const doc = `${r.source_table}|${r.record_id}`;
+      const named = new Set(marker.chunkIndices
+        .map((other) => chunks[other])
+        .filter((o) => o && o !== r && isLegislation(o) && `${o.source_table}|${o.record_id}` === doc)
+        .map(provisionOf)
+        .filter(Boolean));
+      if (!partners.has(idx)) partners.set(idx, []);
+      partners.get(idx).push(named);
+    }
+  }
+  for (const [idx, perMarker] of partners) {
+    if (perMarker.some((named) => named.size !== 1)) continue;
+    const all = new Set(perMarker.map((named) => [...named][0]));
+    if (all.size === 1) chunks[idx] = { ...chunks[idx], pinpoint_provision: [...all][0] };
+  }
 }
 
 function relevanceOf(r) {
@@ -709,6 +733,8 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
   answer = rebuilt
     // "[1]– [2]" (a range written across markers) reads as two markers.
     .replace(/\](?:[ \t]*[–—-][ \t]*)\[(?=\d{1,2}\])/g, '][')
+    // "[2] [1] [2]": one cluster, in order, each source once.
+    .replace(/\[\d{1,2}\](?:[ \t]*\[\d{1,2}\])+/g, (run) => [...new Set(run.match(/\d{1,2}/g).map(Number))].sort((a, b) => a - b).map((n) => `[${n}]`).join(''))
     // Weight tags from the research format ("[Notification]", "[Binding]") are not shown.
     .replace(/[ \t]*\[(?:primary|binding|persuasive|secondary|notification|circular|commentary|book|article|case\s*law|legislation|statute|regulations?|rules?|expert\s+query|master\s+direction|press\s+release|authoritative|guidance)\b[^\]\d\n]{0,40}\](?!\()/gi, '')
     .replace(/[ \t]+([.,;:])/g, '$1')
