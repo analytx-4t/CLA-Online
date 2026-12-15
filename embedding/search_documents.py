@@ -407,6 +407,51 @@ def search_pinecone_db(query_vec, top_k=15, source_filter=None):
         return []
 
 
+# ---------- CLA BOOK CATALOGUE ----------
+
+_BOOK_CATALOGUE = None
+
+
+def get_book_catalogue():
+    """file name (lower case) -> book entry of book_catalogue.json (title, author, edition, the
+    printed label of each PDF page and the pages that are only lists). Built by
+    build_book_catalogue.py from the PDFs."""
+    global _BOOK_CATALOGUE
+    if _BOOK_CATALOGUE is None:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "book_catalogue.json"), encoding="utf-8") as f:
+                books = json.load(f).get("books", [])
+        except Exception as e:
+            sys.stderr.write(f"[Book Catalogue] not loaded ({e}); books are described from the index only.\n")
+            books = []
+        _BOOK_CATALOGUE = {}
+        for book in books:
+            book["list_page_set"] = set(book.get("list_pages") or [])
+            _BOOK_CATALOGUE[str(book.get("file_name", "")).lower()] = book
+    return _BOOK_CATALOGUE
+
+
+def book_entry(file_name):
+    return get_book_catalogue().get(str(file_name or "").strip().lower())
+
+
+def is_book_list_page(file_name, page_no):
+    """True for a contents, table-of-cases or index page: a hit there only names the topic."""
+    book = book_entry(file_name)
+    try:
+        return bool(book) and int(page_no) in book["list_page_set"]
+    except (TypeError, ValueError):
+        return False
+
+
+def book_citation_parts(file_name, page_no, fallback_title=None):
+    """(title, author, edition, printed page label) of a book page."""
+    book = book_entry(file_name) or {}
+    title = book.get("title") or re.sub(r"_PRINT(?:\s*\(\d+\))?(?:\.pdf)?$", "", str(fallback_title or file_name or ""), flags=re.IGNORECASE).strip()
+    label = (book.get("page_labels") or {}).get(str(page_no)) if page_no is not None else None
+    return title, book.get("author"), book.get("edition"), label
+
+
 # ---------- PINECONE UNSTRUCTURED BOOKS SEARCH ----------
 
 def search_pinecone_books(query_vec, top_k=8):
@@ -419,26 +464,35 @@ def search_pinecone_books(query_vec, top_k=8):
         return []
 
     try:
+        # Contents, table-of-cases and index pages are dropped (they only name a case or topic
+        # and point elsewhere), so more candidates are read than are returned.
         res = index.query(
             vector=query_vec,
-            top_k=top_k,
+            top_k=min(top_k * 2 + 4, 40),
             include_metadata=True
         )
 
         results = []
         for match in res.matches:
+            if len(results) >= top_k:
+                break
             meta = match.metadata or {}
             chunk_text = meta.get("text") or meta.get("raw_text") or meta.get("chunk_text") or ""
-            book_name = meta.get("book_name") or meta.get("file_name") or "CLA Reference Book"
-            file_name = meta.get("file_name") or (f"{book_name}.pdf" if not str(book_name).endswith(".pdf") else str(book_name))
+            raw_book_name = meta.get("book_name") or meta.get("file_name") or "CLA Reference Book"
+            file_name = meta.get("file_name") or (f"{raw_book_name}.pdf" if not str(raw_book_name).endswith(".pdf") else str(raw_book_name))
             page_no = meta.get("page_number") or meta.get("page_no") or 1
+            if is_book_list_page(file_name, page_no):
+                continue
+            book_name, author, edition, page_label = book_citation_parts(file_name, _as_int(page_no), raw_book_name)
             section_label = meta.get("section_label") or meta.get("source") or f"Page {page_no}"
             s3_url = f"/api/view-pdf?file={quote(file_name)}&page={page_no}#page={page_no}"
 
             if not chunk_text.startswith("["):
                 header_parts = ["CLA Books", f"Book: {book_name}"]
+                if author:
+                    header_parts.append(f"Author: {author}")
                 if page_no:
-                    header_parts.append(f"Page: {page_no}")
+                    header_parts.append(f"Page: {page_label or page_no}")
                 if section_label:
                     header_parts.append(f"Section: {section_label}")
                 prefix = "[" + " | ".join(header_parts) + "]\n"
@@ -450,7 +504,7 @@ def search_pinecone_books(query_vec, top_k=8):
                 "Title": book_name,
                 "Category": "Book / PDF (Pinecone)",
                 "FileName": file_name,
-                "Author": "Corporate Law Adviser",
+                "Author": author or "Corporate Law Adviser",
                 "Sections": section_label,
             }
             child_obj = {
@@ -477,10 +531,13 @@ def search_pinecone_books(query_vec, top_k=8):
                 "subject": book_name,
                 "sections": section_label,
                 "doc_title": book_name,
-                "law_title": f"{book_name} (Page {page_no})",
+                "law_title": f"{book_name} (p. {page_label or page_no})",
                 "file_name": file_name,
                 "filename": file_name,
                 "page_number": page_no,
+                "page_label": page_label,
+                "author": author,
+                "edition": edition,
                 "s3_url": s3_url,
                 "is_book": True,
                 "doc_date": None,
@@ -655,6 +712,109 @@ def run_tool_searches(searches):
             sys.stderr.write(f"[Tool Search] Provisions left as indexed ({e}).\n")
         batches.append(hits)
     return batches
+
+
+# ---------- CATALOGUE PASSAGES ----------
+
+CATALOGUE_PASSAGE_LIMIT = 40
+
+
+def catalogue_passages(records, books=None):
+    """Citable passages for catalogue entries: the opening chunk of each listed record (its title,
+    number, date and first paragraph), read by parent id with a metadata filter, and the title
+    page of each listed book. Used when a question needs every item of a list (all notifications
+    of a month, every work of an author), which a similarity search cannot guarantee."""
+    out = []
+    index = get_pinecone_db_index()
+    by_table = {}
+    for rec in (records or [])[:CATALOGUE_PASSAGE_LIMIT]:
+        if isinstance(rec, dict) and rec.get("t") and rec.get("id") is not None:
+            by_table.setdefault(rec["t"], []).append(rec)
+    for table, recs in by_table.items():
+        if index is None:
+            break
+        ids = []
+        for rec in recs:
+            try:
+                ids.append(int(rec["id"]))
+            except (TypeError, ValueError):
+                pass
+        if not ids:
+            continue
+        try:
+            res = index.query(vector=_PROBE_VECTOR, top_k=min(len(ids) * 2, 200), include_metadata=True,
+                              filter={"source_table": {"$eq": table}, "parent_id": {"$in": ids}, "chunk_index": {"$lte": 1}})
+        except Exception as e:
+            sys.stderr.write(f"[Catalogue] {table} passages not read ({e}).\n")
+            forget_index_hosts()
+            continue
+        first = {}
+        for match in res.matches or []:
+            doc = describe_db_chunk(match.id, match.metadata)
+            pid = _as_int(doc.get("parent_id"))
+            if pid is None or doc.get("amendment_history"):
+                continue
+            if pid not in first or doc["chunk_index"] < first[pid]["chunk_index"]:
+                first[pid] = doc
+        meta_by_id = {int(r["id"]): r for r in recs if str(r.get("id")).isdigit()}
+        for pid in ids:
+            doc = first.get(pid)
+            if not doc:
+                continue
+            rec = meta_by_id.get(pid, {})
+            result = as_search_result(doc, 1.0)
+            result["doc_date"] = rec.get("date") or doc.get("doc_date")
+            result["author"] = rec.get("author")
+            result["catalogue_entry"] = True
+            out.append(result)
+    for book in (books or [])[:12]:
+        file_name = book.get("file_name")
+        title, author, edition, _ = book_citation_parts(file_name, 3, book.get("title"))
+        body = (f"{title}, by {author or 'CLA'}, {edition or ''} edition, published by "
+                f"{book.get('publisher') or 'Corporate Law Adviser'}. ISBN {book.get('isbn') or '-'}; {book.get('pages') or '?'} pages.")
+        out.append({
+            "embedding_id": f"book-title|{file_name}",
+            "source_table": "CLA Books", "record_id": f"book-title|{file_name}", "parent_id": 3,
+            "chunk_text": f"[CLA Books | Book: {title} | Author: {author}]\n{body}", "chunk_body": body,
+            "chunk_index": 0, "section_label": "Title page", "category": "Legal Reference Books & Publications",
+            "subject": title, "sections": "Title page", "doc_title": title, "law_title": title,
+            "file_name": file_name, "filename": file_name, "page_number": 3, "page_label": None,
+            "author": author, "edition": edition, "is_book": True, "doc_date": None, "score": 1.0,
+            "database_source": "Pinecone_Books", "catalogue_entry": True,
+        })
+    return out
+
+
+def book_phrase_passages(phrases, limit=6):
+    """Book passages that name one of `phrases` exactly (a case title, a person, a defined
+    expression), the pages with most mentions first. Contents, table-of-cases and index pages
+    are left out: they name the case and point elsewhere."""
+    import book_pages
+    out, seen = [], set()
+    for phrase in phrases[:4]:
+        for hit in book_pages.find_phrase(phrase, skip_page=is_book_list_page, limit=limit):
+            key = (hit["file_name"], hit["page"])
+            if key in seen:
+                continue
+            seen.add(key)
+            file_name, page_no = hit["file_name"], hit["page"]
+            title, author, edition, label = book_citation_parts(file_name, page_no)
+            body = book_pages.passage_around(hit["text"], phrase)
+            header = f"[CLA Books | Book: {title} | Author: {author} | Page: {label or page_no}]\n"
+            out.append({
+                "embedding_id": f"book-page|{file_name}|{page_no}",
+                "source_table": "CLA Books", "record_id": f"book-page|{file_name}|{page_no}", "parent_id": page_no,
+                "chunk_text": header + body, "chunk_body": body, "chunk_index": 0,
+                "section_label": f"Page {label or page_no}", "category": "Legal Reference Books & Publications",
+                "subject": title, "sections": f"Page {label or page_no}", "doc_title": title,
+                "law_title": f"{title} (p. {label or page_no})", "file_name": file_name, "filename": file_name,
+                "page_number": page_no, "page_label": label, "author": author, "edition": edition,
+                "is_book": True, "doc_date": None, "score": 0.9 + min(hit["hits"], 5) / 100,
+                "database_source": "Pinecone_Books", "exact_match": phrase,
+            })
+            if len(out) >= limit:
+                return out
+    return out
 
 
 # ---------- CITATION & SOURCE DETAILS RESOLUTION ----------
@@ -835,78 +995,169 @@ def fetch_source_details(source_table, record_id, parent_id=None, file_name=None
 
 # ---------- CLI / STDIN INTERFACE FOR NODE.JS INTEGRATION ----------
 
+def dispatch(payload):
+    """Runs one JSON action and returns the response object ({"results": ...} or {"error": ...})."""
+    if not isinstance(payload, dict):
+        return {"error": "Payload must be a JSON object."}
+    action = payload.get("action", "search")
+
+    if action == "ping":
+        return {"results": "pong"}
+    if action == "get_citation":
+        details = fetch_source_details(payload.get("source_table"), payload.get("record_id"), payload.get("parent_id"),
+                                       payload.get("file_name"), payload.get("focus_indices"))
+        return {"error": "Source not found in the index."} if details is None else {"results": details}
+    if action == "resolve_definitions":
+        from definition_resolver import resolve_definitions
+        return {"results": resolve_definitions(payload.get("terms"), payload.get("primary_act"))}
+    if action == "expand_passages":
+        from definition_resolver import expand_passages
+        return {"results": expand_passages(payload.get("ids"))}
+    if action == "tool_search":
+        return {"results": run_tool_searches(payload.get("searches"))}
+    if action == "catalogue_query":
+        import catalogue
+        return {"results": catalogue.query(payload.get("params") or {})}
+    if action == "catalogue_passages":
+        return {"results": catalogue_passages(payload.get("records") or [], payload.get("books") or [])}
+    if action == "book_page":
+        import book_pages
+        return {"results": book_pages.render_page(payload.get("file_name"), payload.get("page"),
+                                                  payload.get("highlight") or "", payload.get("zoom") or 2.0)}
+    if action == "book_phrase_passages":
+        return {"results": book_phrase_passages(payload.get("phrases") or [], payload.get("limit") or 6)}
+    if action == "locate_book_passage":
+        import book_pages
+        return {"results": book_pages.locate_passage(payload.get("file_name"), payload.get("page"),
+                                                     payload.get("text") or "")}
+
+    query = payload.get("query", "")
+    top_k = payload.get("top_k", 10)
+    source_filter = payload.get("source_filter")
+    inferred_sections = payload.get("inferred_sections", [])
+    primary_act = payload.get("primary_act", None)
+
+    results = dual_retrieval(
+        query_text=query,
+        top_k_db=top_k,
+        top_k_books=8,
+        source_filter=source_filter,
+        inferred_sections=inferred_sections,
+        primary_act=primary_act,
+        primary_query=payload.get("primary_query")
+    )
+    from definition_resolver import stitch_primary_passages, with_definitions
+    from instrument_retrieval import named_instruments, with_governing_instruments
+    if not source_filter:
+        results = with_governing_instruments(
+            results, get_pinecone_db_index(), primary_act, payload.get("keywords"),
+            [query, payload.get("primary_query")],
+            question=payload.get("question"), inferred_sections=inferred_sections)
+    try:
+        results = stitch_primary_passages(results)
+    except Exception as e:
+        sys.stderr.write(f"[Stitch] Provisions left as indexed ({e}).\n")
+    defined_terms = payload.get("defined_terms") or []
+    if defined_terms:
+        try:
+            results = with_definitions(results, defined_terms, primary_act,
+                                       named_instruments(None, payload.get("keywords")))
+        except Exception as e:
+            sys.stderr.write(f"[Definitions] Not resolved ({e}).\n")
+    return {"results": results}
+
+
 def handle_json_input():
     raw_input = sys.stdin.read()
     if not raw_input or not raw_input.strip():
         print(json.dumps({"error": "Empty stdin payload"}))
         return
-
     try:
         payload = json.loads(raw_input)
     except Exception as e:
         print(json.dumps({"error": f"Invalid JSON payload: {e}"}))
         return
+    try:
+        response = dispatch(payload)
+    except Exception as e:
+        response = {"error": f"{type(e).__name__}: {e}"}
+    print(json.dumps(response, default=str))
 
-    action = payload.get("action", "search")
 
-    if action == "get_citation":
-        source_table = payload.get("source_table")
-        record_id = payload.get("record_id")
-        parent_id = payload.get("parent_id")
-        details = fetch_source_details(source_table, record_id, parent_id, payload.get("file_name"),
-                                       payload.get("focus_indices"))
-        if details is None:
-            print(json.dumps({"error": "Source not found in the index."}))
-        else:
-            print(json.dumps({"results": details}, default=str))
-    elif action == "resolve_definitions":
-        from definition_resolver import resolve_definitions
-        print(json.dumps({"results": resolve_definitions(payload.get("terms"), payload.get("primary_act"))}, default=str))
-    elif action == "expand_passages":
-        from definition_resolver import expand_passages
-        print(json.dumps({"results": expand_passages(payload.get("ids"))}, default=str))
-    elif action == "tool_search":
-        print(json.dumps({"results": run_tool_searches(payload.get("searches"))}, default=str))
-    else:
-        query = payload.get("query", "")
-        top_k = payload.get("top_k", 10)
-        source_filter = payload.get("source_filter")
-        inferred_sections = payload.get("inferred_sections", [])
-        primary_act = payload.get("primary_act", None)
+def serve():
+    """Long-lived worker for the backend (backend/pythonWorker.js).
 
-        results = dual_retrieval(
-            query_text=query,
-            top_k_db=top_k,
-            top_k_books=8,
-            source_filter=source_filter,
-            inferred_sections=inferred_sections,
-            primary_act=primary_act,
-            primary_query=payload.get("primary_query")
-        )
-        # Same process as the search: opening the index and the first embedding call cost
-        # several seconds per process.
-        from definition_resolver import stitch_primary_passages, with_definitions
-        from instrument_retrieval import named_instruments, with_governing_instruments
-        if not source_filter:
-            results = with_governing_instruments(
-                results, get_pinecone_db_index(), primary_act, payload.get("keywords"),
-                [query, payload.get("primary_query")],
-                question=payload.get("question"), inferred_sections=inferred_sections)
+    Reads one JSON request per line on stdin, {"id": ..., "payload": {...}}, and writes one JSON
+    response per line on stdout, {"id": ..., "response": {...}}. Requests run on a thread pool, so
+    one slow search never holds up another; the Pinecone connections, the OpenAI client, the
+    embedding cache and the label maps stay loaded between requests, which removes the 10-40 s
+    start-up a fresh process paid on every search."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    out = sys.stdout
+    # Anything a helper prints must not corrupt the response stream.
+    sys.stdout = sys.stderr
+    write_lock = threading.Lock()
+    pool = ThreadPoolExecutor(max_workers=int(os.getenv("SEARCH_WORKER_THREADS", "8")))
+
+    def reply(request_id, response):
+        line = json.dumps({"id": request_id, "response": response}, default=str)
+        with write_lock:
+            out.write(line + "\n")
+            out.flush()
+
+    def run(request_id, payload):
         try:
-            results = stitch_primary_passages(results)
+            reply(request_id, dispatch(payload))
         except Exception as e:
-            sys.stderr.write(f"[Stitch] Provisions left as indexed ({e}).\n")
-        defined_terms = payload.get("defined_terms") or []
-        if defined_terms:
-            try:
-                results = with_definitions(results, defined_terms, primary_act,
-                                           named_instruments(None, payload.get("keywords")))
-            except Exception as e:
-                sys.stderr.write(f"[Definitions] Not resolved ({e}).\n")
-        print(json.dumps({"results": results}, default=str))
+            sys.stderr.write(f"[Worker] {payload.get('action', 'search') if isinstance(payload, dict) else '?'} failed: {e}\n")
+            reply(request_id, {"error": f"{type(e).__name__}: {e}"})
+
+    # Everything is imported and connected here, on the main thread, before the first request:
+    # importing a C extension (numpy, pulled in by the OpenAI client) on a pool thread while the
+    # main thread is blocked reading stdin deadlocks on Windows, and warm connections are the
+    # point of the worker anyway.
+    try:
+        get_openai_client()
+        try:
+            import numpy  # noqa: F401  (the OpenAI client imports it lazily on first response)
+        except ImportError:
+            pass
+        import definition_resolver  # noqa: F401
+        import instrument_retrieval  # noqa: F401
+        import catalogue
+        catalogue.load()
+        try:
+            import book_pages
+            book_pages.find_phrase("warm up the book text index")
+        except ImportError as e:
+            sys.stderr.write(f"[Worker] Book page rendering unavailable ({e}).\n")
+        get_pinecone_db_index()
+        get_pinecone_books_index()
+        get_legislation_labels()
+        get_legislation_catalogue()
+        get_book_catalogue()
+    except Exception as e:
+        sys.stderr.write(f"[Worker] Warm-up incomplete: {e}\n")
+    reply(None, {"ready": True})
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            message = json.loads(line)
+        except Exception as e:
+            sys.stderr.write(f"[Worker] Bad request line: {e}\n")
+            continue
+        pool.submit(run, message.get("id"), message.get("payload") or {})
 
 
 def main():
+    if "--serve" in sys.argv:
+        serve()
+        return
     if "--json" in sys.argv:
         handle_json_input()
         return

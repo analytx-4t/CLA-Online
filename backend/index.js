@@ -35,6 +35,12 @@ const { renderCitationPage, renderCitationNotFound } = require('./citationPage')
 const { checkBookPdf, bookPdfUrl, sendLocalBook } = require('./bookPdf');
 const { normalizeLegalQuery } = require('./legalQueryNormalizer');
 const { Server } = require('socket.io');
+const searchWorker = require('./pythonWorker');
+const { createChatStore } = require('./chatStore');
+const { createAskDelivery, notifyProgress, ensureCacheIndexes, clearAnswerCache } = require('./askDelivery');
+const { handleWorkspaceRoutes } = require('./workspaceRoutes');
+const { enforceAnswerFormat } = require('./answerFormat');
+const { detectCatalogueIntent, detectCaseNames, runCatalogue } = require('./catalogue');
 
 let logfire;
 const requestProgressStore = new Map();
@@ -120,6 +126,7 @@ function updateRequestProgress(requestId, patch = {}) {
 
   requestProgressStore.set(normalizedRequestId, nextState);
   sweepRequestProgress();
+  notifyProgress(normalizedRequestId, nextState);
   return nextState;
 }
 
@@ -231,43 +238,41 @@ function normalizeGeneratedTitle(title) {
   return titleWords.join(' ');
 }
 
-async function generateConversationTitle({ userContent, assistantContent, requestContext }) {
+// A descriptive chat title in the form "Topic – aspect", e.g. "DPDP Act – employee data
+// compliance" or "Rights issue – shareholder approval".
+async function generateConversationTitle({ userContent, assistantContent, requestContext, model = null }) {
   const prompt = [
-    'Create a short conversation title for the following chat.',
-    'Requirements:',
-    '- 3 to 6 words',
-    '- describe the topic, not the full first message',
-    '- no punctuation, no quotes, no trailing periods',
-    '- make it human readable',
+    'Write a title for this legal research chat in the form "Topic – aspect".',
+    'Topic: the statute, regulation or legal subject (use its short name, e.g. "Companies Act", "SEBI PIT Regulations", "FEMA", "IBC").',
+    'Aspect: what is being asked, in 2 to 5 words.',
+    'At most 9 words in all. Use an en dash between the two parts. No quotes, no full stop.',
+    'Examples: "DPDP Act – employee data compliance", "Rights issue – shareholder approval", "FEMA – share transfer pricing to non-residents".',
     '',
-    'User message:',
-    userContent || 'No user message available',
+    'Question:',
+    String(userContent || '').slice(0, 600),
     '',
-    'Assistant response:',
-    assistantContent || 'No assistant response available',
+    'Start of the answer:',
+    String(assistantContent || '').slice(0, 600),
   ].join('\n');
 
   try {
-    const llm = getLLMProvider(settings.DEFAULT_LLM_PROVIDER, settings.DEFAULT_LLM_MODEL);
+    const llm = model || getLLMProvider(settings.DEFAULT_LLM_PROVIDER, settings.DEFAULT_LLM_MODEL);
     const llmResponse = await llm.generate({
       messages: [{ role: 'user', content: prompt }],
-      systemPrompt: 'You create concise, human-readable chat titles.',
+      systemPrompt: 'You write short, descriptive titles for legal research chats. Reply with the title only.',
       temperature: 0.1,
-      maxTokens: 24,
+      maxTokens: 40,
       requestContext,
     });
-
-    const generatedTitle = normalizeGeneratedTitle(llmResponse?.content || '');
-    if (generatedTitle) {
-      return generatedTitle;
-    }
+    const title = String(llmResponse?.content || '')
+      .split('\n').map((line) => line.trim()).find(Boolean) || '';
+    const cleaned = title.replace(/^["'“”‘’*#\s]+|["'“”‘’*\s]+$/g, '').replace(/\s+-\s+/g, ' – ').replace(/[.]+$/, '').trim();
+    if (cleaned && cleaned.length <= 90) return cleaned;
   } catch (error) {
-    console.warn('Conversation title generation failed, falling back to placeholder title handling.', error?.message || error);
+    console.warn('Conversation title generation failed:', error?.message || error);
   }
 
-  const fallbackSource = `${assistantContent || ''}\n${userContent || ''}`;
-  const fallbackTitle = normalizeGeneratedTitle(fallbackSource);
-  return fallbackTitle || '';
+  return normalizeGeneratedTitle(String(userContent || ''));
 }
 
 async function findOwnedSession(sessionsCollection, sessionId, userId) {
@@ -363,6 +368,10 @@ async function ensureIndexes(db) {
       } catch (dropError) {
         console.log('Could not drop index:', dropError.message);
       }
+    } else if (error?.code === 85 || error?.codeName === 'IndexOptionsConflict') {
+      // The same keys are already indexed under another name (mongoClient.js creates some of
+      // these first): nothing to do.
+      console.log(`Index already present under another name: ${error.message}`);
     } else {
       throw error;
     }
@@ -628,72 +637,23 @@ function getPythonExecutable() {
 }
 
 function runPythonSearch(query, topK = 5, hybrid = true, sourceFilter = null, inferredSections = [], primaryAct = null, options = {}) {
-  return new Promise((resolve, reject) => {
-    // Validate embedding configuration before retrieval
-    validateEmbeddingConfiguration();
-
-    const pythonPath = getPythonExecutable();
-    const scriptPath = path.resolve(__dirname, '../embedding/search_documents.py');
-    if (!fs.existsSync(scriptPath)) {
-      return reject(new Error(`search_documents.py not found at ${scriptPath}`));
-    }
-
-    const child = spawn(pythonPath, [scriptPath, '--json']);
-
-    let stdout = '';
-    let stderr = '';
-
-    child.stdout.on('data', (data) => {
-      stdout += data.toString();
-    });
-
-    child.stderr.on('data', (data) => {
-      stderr += data.toString();
-    });
-
-    child.on('error', (err) => {
-      reject(err);
-    });
-
-    child.on('close', (code) => {
-      if (code !== 0) {
-        return reject(new Error(`Python process exited with code ${code}. Stderr: ${stderr}`));
-      }
-      // The search degrades instead of failing (e.g. definitions not resolved); say so.
-      if (stderr.trim()) {
-        console.warn(`[Python Search] ${stderr.trim().split(/\r?\n/).slice(-6).join(' | ').slice(0, 1200)}`);
-      }
-      try {
-        const result = JSON.parse(stdout);
-        if (result.error) {
-          return reject(new Error(result.error));
-        }
-        resolve(result.results || []);
-      } catch (err) {
-        reject(new Error(`Failed to parse Python output: ${err.message}. Raw output: ${stdout}`));
-      }
-    });
-
-    const inputPayload = JSON.stringify({
-      query: query,
-      top_k: topK,
-      hybrid: hybrid,
-      source_filter: sourceFilter,
-      inferred_sections: inferredSections,
-      primary_act: primaryAct,
-      // The expanded legal query drives the legislation and notification searches.
-      primary_query: options.primaryQuery || null,
-      // Defined terms whose statutory definitions are read from the governing instrument.
-      defined_terms: Array.isArray(options.definedTerms) ? options.definedTerms : [],
-      // Instrument titles among the keywords are searched on their own, with their amendments.
-      keywords: Array.isArray(options.keywords) ? options.keywords : [],
-      // The question as asked, for the keyword scan inside the governing instruments.
-      question: options.question || null
-    });
-
-    child.stdin.write(inputPayload);
-    child.stdin.end();
-  });
+  validateEmbeddingConfiguration();
+  return searchWorker.call({
+    query,
+    top_k: topK,
+    hybrid,
+    source_filter: sourceFilter,
+    inferred_sections: inferredSections,
+    primary_act: primaryAct,
+    // The expanded legal query drives the legislation and notification searches.
+    primary_query: options.primaryQuery || null,
+    // Defined terms whose statutory definitions are read from the governing instrument.
+    defined_terms: Array.isArray(options.definedTerms) ? options.definedTerms : [],
+    // Instrument titles among the keywords are searched on their own, with their amendments.
+    keywords: Array.isArray(options.keywords) ? options.keywords : [],
+    // The question as asked, for the keyword scan inside the governing instruments.
+    question: options.question || null,
+  }, { timeoutMs: 120000 }).then((results) => results || []);
 }
 async function rerankSearchResults(query, results, topK = 5) {
   if (!Array.isArray(results) || results.length === 0) {
@@ -949,51 +909,10 @@ async function performPrioritizedLegalSearch(retrievalQuery, originalQuestion = 
 
 const PYTHON_ACTION_TIMEOUT_MS = 90000;
 
-// Runs one JSON action of embedding/search_documents.py and resolves with its "results".
+// Runs one JSON action of embedding/search_documents.py (in a warm search worker) and
+// resolves with its "results".
 function runPythonAction(payload, { timeoutMs = PYTHON_ACTION_TIMEOUT_MS } = {}) {
-  return new Promise((resolve, reject) => {
-    const scriptPath = path.resolve(__dirname, '../embedding/search_documents.py');
-    if (!fs.existsSync(scriptPath)) {
-      return reject(new Error(`search_documents.py not found at ${scriptPath}`));
-    }
-
-    const child = spawn(getPythonExecutable(), [scriptPath, '--json']);
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn(value);
-    };
-    const timer = setTimeout(() => {
-      child.kill();
-      finish(reject, new Error(`Python action "${payload.action}" timed out after ${Math.round(timeoutMs / 1000)} s`));
-    }, timeoutMs);
-
-    child.stdout.on('data', (data) => { stdout += data.toString(); });
-    child.stderr.on('data', (data) => { stderr += data.toString(); });
-    child.on('error', (err) => finish(reject, err));
-    child.on('close', (code) => {
-      if (code !== 0) {
-        return finish(reject, new Error(`Python process exited with code ${code}. Stderr: ${stderr.slice(-1200)}`));
-      }
-      if (stderr.trim()) {
-        console.warn(`[Python ${payload.action}] ${stderr.trim().split(/\r?\n/).slice(-6).join(' | ').slice(0, 1200)}`);
-      }
-      try {
-        const result = JSON.parse(stdout);
-        if (result.error) return finish(reject, new Error(result.error));
-        finish(resolve, result.results);
-      } catch (err) {
-        finish(reject, new Error(`Failed to parse Python output: ${err.message}. Raw output: ${stdout.slice(0, 300)}`));
-      }
-    });
-
-    child.stdin.write(JSON.stringify(payload));
-    child.stdin.end();
-  });
+  return searchWorker.call(payload, { timeoutMs });
 }
 
 /**
@@ -1004,71 +923,51 @@ function runPythonAction(payload, { timeoutMs = PYTHON_ACTION_TIMEOUT_MS } = {})
  * PDF cannot be opened.
  */
 async function runReasoningToolSearches(requests, authorityContext) {
-  const batches = await runPythonAction({ action: 'tool_search', searches: requests });
+  // Catalogue listings (complete lists by author / date / title) run apart from the searches.
+  const catalogueResults = new Map();
+  await Promise.all(requests.map(async (request, i) => {
+    if (!request || request.tool !== 'catalogue') return;
+    try {
+      const { passages, listing } = await runCatalogue(request.params || {}, request.label || 'the request', runPythonAction);
+      const list = passages.slice();
+      list.listing = listing;
+      catalogueResults.set(i, list);
+    } catch (error) {
+      console.warn(`[Catalogue] Listing failed: ${error.message}`);
+      const list = [];
+      list.listing = 'CATALOGUE: the listing could not be read just now.';
+      catalogueResults.set(i, list);
+    }
+  }));
+  const searches = requests.filter((request) => !(request && request.tool === 'catalogue'));
+  const batches = searches.length ? await runPythonAction({ action: 'tool_search', searches }) : [];
   const lists = Array.isArray(batches) ? batches : [];
   const usableBooks = await findUsableBooks(lists.flat());
-  return requests.map((_, i) => rankByAuthority(lists[i] || [], authorityContext).filter((r) => (
-    !r.excluded_as_stale
-    && !r.excluded_as_unverified
-    && !r.excluded_as_history
-    && !(r.is_book && !usableBooks.has(String(r.file_name || '')))
-  )));
+  let searchIndex = 0;
+  return requests.map((_, i) => {
+    if (catalogueResults.has(i)) return catalogueResults.get(i);
+    const list = lists[searchIndex] || [];
+    searchIndex += 1;
+    return rankByAuthority(list, authorityContext).filter((r) => (
+      !r.excluded_as_stale
+      && !r.excluded_as_unverified
+      && !r.excluded_as_history
+      && !(r.is_book && !usableBooks.has(String(r.file_name || '')))
+    ));
+  });
 }
 
 function runPythonCitation(sourceTable, recordId, parentId = null, fileName = null, focusIndices = []) {
-  return new Promise((resolve, reject) => {
-    const pythonPath = getPythonExecutable();
-    const scriptPath = path.resolve(__dirname, '../embedding/search_documents.py');
-    if (!fs.existsSync(scriptPath)) {
-      return reject(new Error(`search_documents.py not found at ${scriptPath}`));
-    }
-
-    const child = spawn(pythonPath, [scriptPath, '--json']);
-
-    let stdout = '';
-    let stderr = '';
-
-    child.stdout.on('data', (data) => {
-      stdout += data.toString();
-    });
-
-    child.stderr.on('data', (data) => {
-      stderr += data.toString();
-    });
-
-    child.on('error', (err) => {
-      reject(err);
-    });
-
-    child.on('close', (code) => {
-      if (code !== 0) {
-        return reject(new Error(`Python process exited with code ${code}. Stderr: ${stderr}`));
-      }
-      try {
-        const result = JSON.parse(stdout);
-        if (result.error) {
-          return reject(new Error(result.error));
-        }
-        resolve(result.results);
-      } catch (err) {
-        reject(new Error(`Failed to parse Python output: ${err.message}. Raw output: ${stdout.slice(0, 300)}`));
-      }
-    });
-
-    // Record ids are numeric for the structured tables and strings for book chunks.
-    const isNumericId = /^\d+$/.test(String(recordId || ''));
-    const inputPayload = JSON.stringify({
-      action: "get_citation",
-      source_table: sourceTable,
-      record_id: isNumericId ? parseInt(recordId, 10) : (recordId || null),
-      parent_id: parentId ? (parseInt(parentId, 10) || parentId) : null,
-      file_name: fileName || null,
-      focus_indices: focusIndices
-    });
-
-    child.stdin.write(inputPayload);
-    child.stdin.end();
-  });
+  // Record ids are numeric for the structured tables and strings for book chunks.
+  const isNumericId = /^\d+$/.test(String(recordId || ''));
+  return searchWorker.call({
+    action: 'get_citation',
+    source_table: sourceTable,
+    record_id: isNumericId ? parseInt(recordId, 10) : (recordId || null),
+    parent_id: parentId ? (parseInt(parentId, 10) || parentId) : null,
+    file_name: fileName || null,
+    focus_indices: focusIndices,
+  }, { timeoutMs: 60000 });
 }
 
 // A reader usually opens several citations of the same document in a row, so loaded
@@ -1121,11 +1020,45 @@ async function startServer() {
   try {
     const db = await connectDB();
     await ensureIndexes(db);
+    const titleModel = () => getLLMProvider('deepseek', settings.DEEPSEEK_FLASH_MODEL || 'deepseek-v4-flash');
+    const chatStore = createChatStore(db, {
+      generateTitle: (question, answer) => generateConversationTitle({ userContent: question, assistantContent: answer, model: titleModel() }),
+    });
+    await chatStore.ensureIndexes();
+    await ensureCacheIndexes(db);
+    const askDelivery = createAskDelivery({
+      db,
+      chatStore,
+      generateFlash: (request) => titleModel().generate(request),
+    });
+    // After the nightly sync: answers may cite stale material and the catalogue lacks the new
+    // records, so the answer cache is emptied and the catalogue rebuilt (the search workers
+    // reload it when the file changes). Also rebuilt at start-up when it is over a day old.
+    const rebuildCatalogue = () => new Promise((resolve) => {
+      const child = spawn(getPythonExecutable(), [path.join(__dirname, '..', 'embedding', 'catalogue.py'), 'build'], { cwd: path.join(__dirname, '..'), stdio: 'ignore', windowsHide: true });
+      child.on('exit', (code) => { console.log(`[Catalogue] Rebuild finished (code ${code}).`); resolve(code); });
+      child.on('error', (error) => { console.warn('[Catalogue] Rebuild failed to start:', error.message); resolve(-1); });
+    });
+    require('./dbSync/service').onSyncCompleted(async () => {
+      const removed = await clearAnswerCache(db);
+      console.log(`[Answer cache] Cleared ${removed} cached answer(s) after the database sync.`);
+      await rebuildCatalogue();
+    });
+    try {
+      const catalogueFile = path.join(__dirname, '..', 'embedding', 'cla_catalogue.json');
+      const ageMs = fs.existsSync(catalogueFile) ? Date.now() - fs.statSync(catalogueFile).mtimeMs : Infinity;
+      if (ageMs > 26 * 3600 * 1000) setTimeout(() => rebuildCatalogue(), 60 * 1000).unref();
+    } catch (error) {
+      console.warn('[Catalogue] Age check failed:', error.message);
+    }
+
+    // Start the search workers now so the first question does not pay their start-up time.
+    try { searchWorker.warmUp(); } catch (error) { console.warn('[Search worker] Warm-up failed:', error?.message || error); }
 
     const server = http.createServer(async (req, res) => {
       // Set CORS headers
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-user-id, x-auth-user-id');
 
       // Handle preflight OPTIONS request
@@ -1142,6 +1075,11 @@ async function startServer() {
       }
 
       if (await handleAdminRoutes(req, res, db)) {
+        return;
+      }
+
+      // Shared chat workspace, projects, exports, book pages and app settings.
+      if (await handleWorkspaceRoutes(req, res, path, { db, chatStore, runPythonAction })) {
         return;
       }
 
@@ -1221,6 +1159,7 @@ async function startServer() {
           const highlight = params.get('highlight') || '';
           const claim = params.get('claim') || '';
           const theme = params.get('theme') === 'dark' ? 'dark' : 'light';
+          const embed = params.get('embed') === '1';
           // ids of the cited chunks, e.g. "Legislation|79|33,Legislation|79|120"
           const citedIds = (params.get('ids') || '').split(',').map(id => id.trim()).filter(Boolean);
 
@@ -1239,7 +1178,7 @@ async function startServer() {
 
           let htmlResponse;
           if (!details || !Array.isArray(details.chunks) || details.chunks.length === 0) {
-            htmlResponse = renderCitationNotFound({ theme, sourceTable, highlightText: highlight, title: params.get('title') || '' });
+            htmlResponse = renderCitationNotFound({ theme, sourceTable, highlightText: highlight, title: params.get('title') || '', embed });
           } else {
             let pdfUrl = null;
             if (details.document && details.document.is_book) {
@@ -1250,7 +1189,8 @@ async function startServer() {
               // A book chunk is one source; its id is the record id itself.
               if (!citedIds.length && recordId) citedIds.push(recordId);
             }
-            htmlResponse = renderCitationPage(details, { theme, citedIds, highlightText: highlight, claim, pdfUrl });
+            // Books are shown page by page (the chat's book viewer); the whole PDF is never offered.
+            htmlResponse = renderCitationPage(details, { theme, citedIds, highlightText: highlight, claim, pdfUrl: null, embed });
           }
 
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1265,6 +1205,12 @@ async function startServer() {
 
       // The book PDFs are kept on this server (books/ folder) and sent with range support.
       if (path.startsWith('/api/book-file/') && (req.method === 'GET' || req.method === 'HEAD')) {
+        // Readers see the cited pages only (/api/book-view); the whole book is not downloadable.
+        if (String(process.env.BOOK_PDF_DOWNLOAD || 'false').toLowerCase() !== 'true') {
+          res.writeHead(403, { 'Content-Type': 'text/plain' });
+          res.end('The book is shown page by page from the cited passage.');
+          return;
+        }
         try {
           const name = decodeURIComponent(path.slice('/api/book-file/'.length));
           if (!sendLocalBook(req, res, name)) {
@@ -1286,6 +1232,15 @@ async function startServer() {
           const fileName = (params.get('file') || params.get('fileName') || params.get('file_name') || '').trim();
           const page = String(parseInt(params.get('page') || params.get('page_number') || '1', 10) || 1);
           const highlight = params.get('highlight') || params.get('text') || params.get('excerpt') || '';
+
+          // Links from older chats: open the cited page in the book viewer, not the whole PDF.
+          if (String(process.env.BOOK_PDF_DOWNLOAD || 'false').toLowerCase() !== 'true') {
+            const viewParams = new URLSearchParams({ file: fileName, page });
+            if (highlight) viewParams.set('q', highlight.slice(0, 900));
+            res.writeHead(302, { 'Location': `/api/book-view?${viewParams.toString()}` });
+            res.end();
+            return;
+          }
 
           const pdf = await checkBookPdf(fileName);
           if (pdf.available) {
@@ -1417,6 +1372,14 @@ async function startServer() {
       }
 
       if (path === '/api/ask' && req.method === 'POST') {
+        let askPayload;
+        try {
+          askPayload = await getRequestBody(req);
+        } catch (error) {
+          setJsonHeaders(res, 400);
+          res.end(JSON.stringify({ error: 'The request body is not valid JSON.' }));
+          return;
+        }
         // Wrap entire RAG request in comprehensive tracing
         const executeRAGRequest = async () => {
           const payload = await getRequestBody(req);
@@ -1462,6 +1425,41 @@ async function startServer() {
 
           const activeQuery = contextualResult.standaloneQuery || question.trim();
           const chatSessionHistory = contextualResult.history || [];
+          req.askMeta = { standaloneQuestion: activeQuery, instruments: [] };
+
+          // Query expansion does not depend on the safety check, so both run at once; the
+          // expansion result is only used once the question has been cleared.
+          const { expandLegalQuery: startExpansion } = require('./agentSystem');
+          const expansionPromise = startExpansion(activeQuery);
+          expansionPromise.catch(() => {});
+
+          // Questions that ask for a complete list (by author, by date, which books) are
+          // answered from the catalogue as well as by search.
+          const catalogueIntent = (Array.isArray(payload.attachments) && payload.attachments.length) ? null : detectCatalogueIntent(activeQuery);
+          const cataloguePromise = catalogueIntent
+            ? runCatalogue(catalogueIntent.params, catalogueIntent.label, runPythonAction).catch((error) => {
+              console.warn(`[Catalogue] ${error.message}`);
+              return null;
+            })
+            : Promise.resolve(null);
+
+          // A case named in the question ("Bentley Stevens v Jones") is looked up word for word
+          // in the books' full text and in the case-law titles: a party name has little meaning
+          // for semantic search to match.
+          const caseNames = detectCaseNames(activeQuery);
+          const casePromise = caseNames.length
+            ? Promise.all([
+              runPythonAction({ action: 'book_phrase_passages', phrases: caseNames, limit: 6 }).catch((error) => {
+                console.warn(`[Case lookup] Books: ${error.message}`);
+                return [];
+              }),
+              runCatalogue({ tables: ['Caselaws'], title_contains: caseNames[0].replace(/\s+v\s+/i, ' '), limit: 8 }, `case law titled "${caseNames[0]}"`, runPythonAction).catch(() => null),
+            ]).then(([bookPassages, caseLaw]) => {
+              const passages = [...(caseLaw && caseLaw.result.total ? caseLaw.passages : []), ...(Array.isArray(bookPassages) ? bookPassages : [])];
+              console.log(`[Case lookup] ${caseNames.join(' | ')}: ${caseLaw ? caseLaw.result.total : 0} case-law title(s), ${Array.isArray(bookPassages) ? bookPassages.length : 0} book page(s)`);
+              return passages;
+            })
+            : Promise.resolve([]);
           if (contextualResult.isFollowUp) {
             console.log(`[RAG Endpoint] Follow-up query detected. Contextualized query: "${activeQuery}"`);
           }
@@ -1627,7 +1625,7 @@ async function startServer() {
             const queryExpansion = await traceQueryExpansion({
               originalQuestion: activeQuery,
               expandLegalQuery: async () => {
-                return await expandLegalQuery(activeQuery);
+                return await expansionPromise;
               },
               requestContext: req.requestContext,
               metadata: {
@@ -1641,6 +1639,7 @@ async function startServer() {
 
             const expandedQuery =
               queryExpansion.expandedQuery || activeQuery;
+            req.askMeta.instruments = splitInstruments(queryExpansion.primaryAct).slice(0, 3);
 
             const expansionKeywords =
               Array.isArray(queryExpansion.keywords)
@@ -1830,11 +1829,19 @@ async function startServer() {
                 mode: queryExpansionResult?.currencyRequirement || '',
                 question: activeQuery,
               };
+              const catalogue = await cataloguePromise;
+              if (catalogue) {
+                console.log(`[Catalogue] ${catalogueIntent.kind} "${catalogueIntent.label}": ${catalogue.result.total} record(s), ${catalogue.passages.length} passage(s)`);
+              }
+              const exactCasePassages = await casePromise;
+              const firstPass = Array.isArray(results) ? results : [];
               reasoning = await runReasoningAgent({
                 question,
                 standaloneQuestion: activeQuery,
                 expansion: queryExpansionResult || {},
-                initialPassages: Array.isArray(results) ? results : [],
+                initialPassages: [...exactCasePassages, ...(catalogue ? catalogue.passages : []), ...firstPass],
+                catalogueListing: catalogue ? catalogue.listing : '',
+                onTextDelta: typeof req.onAnswerDelta === 'function' ? req.onAnswerDelta : null,
                 history: chatSessionHistory,
                 attachmentContext,
                 requestContext: req.requestContext,
@@ -1923,11 +1930,11 @@ The user message holds the question and a Search Context of numbered passages, e
 
 1. CITATIONS. End every sentence or list item that states law, a holding, a procedural step or a fact taken from the Search Context with the number of the passage it came from, in square brackets, e.g. "...by special resolution [3]." Use the number N from that passage's "[Source N]" label. Cite only the passage that actually states the point; when two passages state it, write [3][7]. Never cite a passage only because it is on the same topic, never invent a number, and never write a range or a long run of numbers. A sentence that merely links or sums up points already cited needs no marker. Do not put a source's title or file name in place of the marker, and do not write a "Sources" or "Sources Used" list: the interface shows the numbered sources under your answer.
 1A. AUTHORITY AND CURRENCY. Each passage has a Type and usually an "Authority:" line; some have a "Currency:" line. State what the law is from primary law (the Act, Rules or Regulations, then notifications and circulars) and cite that passage. A passage headed "Statutory definition of:" is the complete definition with its provision number: quote or closely follow it. Commentary, articles, books, expert queries and regulator papers are not law: use them only to explain, never as the citation for what a provision says, and never take a number, threshold, time limit or list from them. Where passages conflict, the newer effective primary text wins. State each provision in one version only, the one in force now: where an amendment changes the current text, give the amended wording, never the old and the new together, and never wording a passage says was substituted or omitted ("for the words X ...", "prior to substitution it read as"). Never state as current law anything from a passage whose Currency line says it concerns a replaced instrument or pre-dates the governing one, and do not add how the law used to read unless the question asks.
-1B. ANSWER FIRST, THEN STOP. The first sentence of the Overview answers the question or states the governing provision with its number. Synthesise by legal point; never go through the passages one by one or report what an article "says". Do not add obligations, compliance steps, penalties, rationale or history that the question did not ask for. Before each sub-heading ask whether the question asked for it; if it did not, leave it out (asked when a duty arises, do not go on to how it is discharged). A single-issue question takes about 150 to 350 words and never more than 400. Summarise a long statutory list by the kinds of item in it, naming only the items the question turns on, unless the question asks for the list itself.
+1B. ANSWER FIRST, THEN STOP. The first sentence of the Summary answers the question or states the governing provision with its number. Synthesise by legal point; never go through the passages one by one or report what an article "says". Do not add obligations, compliance steps, penalties, rationale or history that the question did not ask for. Before each sub-heading ask whether the question asked for it; if it did not, leave it out (asked when a duty arises, do not go on to how it is discharged). A single-issue question takes about 150 to 350 words and never more than 400. Summarise a long statutory list by the kinds of item in it, naming only the items the question turns on, unless the question asks for the list itself.
 1C. DEFINITIONS. For "who is / what is / is X a ..." questions: give the statutory definition first with its provision number; then, in the order the definition uses them, explain each defined term inside it that is needed to apply it, each with its own provision number (for example insider -> connected person, including persons deemed connected -> unpublished price sensitive information). Where a definition deems a class of persons or things to fall within the term, always say so and say what kind of persons they are, even when you do not list them all. Define a term before discussing restrictions on it. For a status question ("is X a ...?") state the definition's limbs and go into a defined term only as far as the status turns on it: do not set out every deemed category or listed item. Only the limbs written in a definition are categories of the defined term: a class created elsewhere for compliance purposes (such as persons designated under a code of conduct) is a compliance category whose members fall within the definition only if they meet one of its limbs. Never call such a class a type, category or sub-set of the defined term. For any other kind of question (a threshold, a time limit, a procedure, a consequence) do not add a section of definitions: use a defined term's meaning only in the sentence that needs it.
-2. STRUCTURE. Use exactly three main headings, each on its own line in exactly this form: "## Overview", "## Analysis", "## Conclusion". Every sub-heading inside the Analysis goes on its own line as "### Sub-heading text". Never use bold text as a heading and never add any other "##" heading.
+2. STRUCTURE. Use these main headings, each on its own line in exactly this form: "## Summary" (the answer in two to four sentences), then "## Analysis" (the reasoning, with each sub-heading on its own line as "### Sub-heading text"), then "## Assumptions" only if the answer depends on facts the question does not give. Never use bold text as a heading, never add any other "##" heading, and never write a "Position" line or a "Route map". Make each point once: do not restate the Summary in the Analysis or end with a recap.
 3. STANDALONE ANSWER. Write a finished piece of legal analysis for the reader. Never describe how it was produced: do not mention "the database", "the sources provided", "the retrieved material", "the context", source agents, or what was or was not found, and do not write about gaps, missing material or what "could not be confirmed". Where the passages do not support a point, leave that point out without comment and answer the rest fully. Only if the passages do not address the core of the question at all, reply with exactly this one sentence and nothing else: "I could not find authority on this in the CLAOnline database. Please try rephrasing or narrowing your question."
-4. OPENING. Begin the Overview with the legal position itself. No preamble such as "Based on...".
+4. OPENING. Begin the Summary with the legal position itself. No preamble such as "Based on...".
 5. HIGHLIGHT. Wrap one to three key rules or holdings in double equal signs, e.g. ==Section 135 requires qualifying companies to spend 2% of average net profits on CSR==.
 6. CLOSING. End the answer with this line: "This is legal research, not legal advice. Please verify against the primary source."
 6A. LENGTH LIMIT. From the Overview heading to the end of the Conclusion: at most 400 words when the question raises one issue, at most 650 when it has two or more parts or asks for a procedure. Before you finish, count; if you are over, cut repeated points and long lists first.
@@ -2107,10 +2114,14 @@ What is the penalty for violating this provision?`;
             // so the citation check below runs on the text the reader will actually get.
             // A Reasoning Agent answer follows the Part C format of its own prompt, whose length
             // is set by the question (route maps, requirement sweeps), so it is not shortened.
+            // Client format: Summary, Analysis, Assumptions; no Position line, no Route map, no
+            // Sources section (the chat lists the cited sources itself), no repeated points.
+            const formatted = enforceAnswerFormat(parsedResponse.answer);
+            console.log(`[RAG Endpoint] Format: ${JSON.stringify(formatted.stats)}`);
             const condensed = reasoning
-              ? { answer: normalizeAnswerStructure(parsedResponse.answer, { keepSourcesSection: true }), stats: { condensed: false, reason: 'reasoning-agent-answer' } }
+              ? { answer: normalizeAnswerStructure(formatted.answer), stats: { condensed: false, reason: 'reasoning-agent-answer' } }
               : await condenseIfLong({
-                answer: normalizeAnswerStructure(parsedResponse.answer),
+                answer: normalizeAnswerStructure(formatted.answer),
                 question: activeQuery,
                 generate: checkerModel,
               });
@@ -2155,7 +2166,7 @@ What is the penalty for violating this provision?`;
 
             // Keep only the sources the answer cites, rank them by relevance, and renumber
             // the inline markers to match: [1] in the text is source 1 in the list.
-            const finalized = finalizeAnswer(verification.answer, results, { keepSourcesSection: Boolean(reasoning) });
+            const finalized = finalizeAnswer(verification.answer, results);
             answerText = finalized.answer;
             const citedSources = finalized.sources;
 
@@ -2449,14 +2460,17 @@ What is the penalty for violating this provision?`;
           }
         }; // Close executeRAGRequest function
 
-        // Execute with root tracing
-        try {
-          await executeRAGRequest();
-        } catch (rootErr) {
-          console.error('[RAG Endpoint] Root execution error:', rootErr);
-          setJsonHeaders(res, 500);
-          res.end(JSON.stringify({ error: 'Request processing failed.' }));
-        }
+        // Execute with root tracing. askDelivery saves the chat, serves repeat questions from
+        // the answer cache and, for { stream: true }, streams progress and the answer as SSE.
+        await askDelivery.deliver(req, res, askPayload, async () => {
+          try {
+            await executeRAGRequest();
+          } catch (rootErr) {
+            console.error('[RAG Endpoint] Root execution error:', rootErr);
+            setJsonHeaders(res, 500);
+            res.end(JSON.stringify({ error: 'Request processing failed.' }));
+          }
+        });
         return;
       }
 
@@ -3110,6 +3124,9 @@ What is the penalty for violating this provision?`;
     });
     const shutdown = async () => {
       console.log('Shutting down server...');
+      try { searchWorker.shutdown(); } catch (_) { /* already stopped */ }
+      // Open answer streams would hold the server open: give them a moment, then exit.
+      setTimeout(() => process.exit(0), 8000).unref();
       server.close(async () => {
         await closeDB();
         process.exit(0);

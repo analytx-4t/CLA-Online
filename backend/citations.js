@@ -9,7 +9,9 @@
  * Everything here is pure (no network, no database) so it can be unit-tested.
  */
 
-const NO_ANSWER_TEXT = 'I could not find authority on this in the CLAOnline database. Please try rephrasing or narrowing your question.';
+// What the model writes when nothing on point was found. The reader never sees this sentence
+// as it is: noAnswer.js turns it into a reply that says what was searched and how to rephrase.
+const NO_ANSWER_TEXT = "I couldn't find authority on this in the CLA database.";
 const DISCLAIMER_TEXT = 'This is legal research, not legal advice. Please verify against the primary source.';
 
 const SOURCE_TYPE_LABELS = [
@@ -30,7 +32,7 @@ const EXCERPT_LENGTH = 320;
 const PASSAGE_TEXT_LENGTH = 1600;
 
 function isNoAnswer(text) {
-  return /could not find authority/i.test(String(text || ''));
+  return /could(?:n['’]t| not) find (?:any )?authority/i.test(String(text || ''));
 }
 
 function sourceTypeLabel(sourceTable, isBook) {
@@ -89,6 +91,10 @@ function cleanBookTitle(name) {
 function displayTitle(r) {
   const title = collapseWhitespace(r.doc_title || r.law_title || r.subject || '');
   if (isBookResult(r)) return cleanBookTitle(r.doc_title || r.file_name || 'CLA reference book');
+  if (isLegislation(r)) {
+    const provision = provisionOf(r);
+    return provision && !title.toLowerCase().includes(provision.toLowerCase()) ? `${title}, ${provision}` : title;
+  }
   const table = String(r.source_table || '');
   if (/case/i.test(table) && r.citation && !title.includes(r.citation)) return `${title} ${r.citation}`;
   if (/comm/i.test(table) && r.law_title && r.law_title !== r.doc_title) {
@@ -97,10 +103,76 @@ function displayTitle(r) {
   return title || `${table} #${r.record_id}`;
 }
 
-// Chunks of the same document (or the same book page) are one source.
+// How a book is named in the source list: the client asked for the author up front
+// ("Publication by Dr. K R Chandratre titled ...").
+function bookSourceTitle(r) {
+  const title = cleanBookTitle(r.doc_title || r.file_name || 'CLA reference book');
+  return r.author ? `Publication by ${r.author} titled “${title}”` : title;
+}
+
+function isLegislation(r) {
+  return /legis/i.test(String((r && r.source_table) || ''));
+}
+
+// The unit a provision of this instrument is numbered in.
+function provisionUnit(title) {
+  const t = String(title || '');
+  if (/\bregulations?\b/i.test(t)) return 'Regulation';
+  if (/\brules?\b/i.test(t)) return 'Rule';
+  if (/\b(?:order|scheme)\b/i.test(t) && !/\bact\b/i.test(t)) return 'Paragraph';
+  return 'Section';
+}
+
+// The provision a legislation chunk sets out: the resolver's reference when it has one, else
+// the number the chunk opens with ("23. Offences and penalties ..."). Null when the chunk
+// does not open a numbered provision (a chapter heading, the middle of a long section).
+function provisionOf(r) {
+  if (!r || !isLegislation(r)) return null;
+  if (r.provision_ref) return collapseWhitespace(r.provision_ref);
+  if (r.pinpoint_provision) return r.pinpoint_provision;
+  const body = collapseWhitespace(chunkBody(r)).slice(0, 200);
+  const opening = body.match(/^(?:\[?\s*)?(\d{1,3}[A-Z]{0,3})\s*\.\s*(?:\[|\(|[A-Z“"])/);
+  if (!opening) return null;
+  return `${provisionUnit(r.doc_title || r.law_title)} ${opening[1]}`;
+}
+
+// Chunks of the same document (or the same book page, or the same provision of an Act) are
+// one source, so a citation points at the provision rather than the whole Act.
 function documentKey(r) {
   if (isBookResult(r)) return `book|${r.file_name || r.doc_title}|${r.page_number || r.parent_id || ''}`;
+  const provision = provisionOf(r);
+  if (provision) return `${r.source_table}|${r.record_id}|${provision.toLowerCase()}`;
   return `${r.source_table}|${r.record_id}`;
+}
+
+// A legislation chunk with no provision number of its own (the heading or the sub-sections
+// of a section, without its number) takes the provision the answer names when citing it
+// ("under section 166 ... [3]"): every sentence that cites the chunk and names exactly one
+// provision must name the same one. Where the chunk text does contain provision numbers, the
+// named one has to be among them.
+function pinpointFromSentences(chunks, markerPlan, answer) {
+  const tallies = new Map();
+  for (const marker of markerPlan) {
+    const sentence = sentenceBefore(answer, marker.start);
+    const refs = [...sentence.matchAll(/\b(section|regulation|rule|paragraph)s?\s+(\d{1,3}[A-Z]{0,3})\b/gi)];
+    const distinct = [...new Set(refs.map((r) => `${r[1][0].toUpperCase()}${r[1].slice(1).toLowerCase().replace(/s$/, '')} ${r[2]}`))];
+    if (distinct.length !== 1) continue;
+    for (const idx of marker.chunkIndices) {
+      const r = chunks[idx];
+      if (!r || !isLegislation(r) || provisionOf(r)) continue;
+      if (!tallies.has(idx)) tallies.set(idx, new Set());
+      tallies.get(idx).add(distinct[0]);
+    }
+  }
+  for (const [idx, named] of tallies) {
+    if (named.size !== 1) continue;
+    const provision = [...named][0];
+    const number = provision.split(' ')[1];
+    const body = chunkBody(chunks[idx]);
+    const numbered = /(?:^|\s)(?:section|regulation|rule)\s+\d|^\s*\d{1,3}[A-Z]{0,3}\s*\./i.test(body);
+    if (numbered && !new RegExp(`(?:^|[^0-9])${number}(?![0-9])`).test(body)) continue;
+    chunks[idx] = { ...chunks[idx], pinpoint_provision: provision };
+  }
 }
 
 function relevanceOf(r) {
@@ -306,7 +378,7 @@ function verifyMarker(sentence, citedIndices, passageTokenList) {
 // Answer text clean-up
 // ---------------------------------------------------------------------------
 
-const MAIN_HEADINGS = ['Overview', 'Analysis', 'Conclusion'];
+const MAIN_HEADINGS = ['Summary', 'Overview', 'Analysis', 'Assumptions', 'Conclusion'];
 
 function headingText(line) {
   return line.trim()
@@ -468,8 +540,10 @@ function isHollowAnswer(answer) {
       .replace(/\s+/g, ' ')
       .trim();
   };
+  const summary = bodyOf('Summary');
   const analysis = bodyOf('Analysis');
   const conclusion = bodyOf('Conclusion');
+  if (summary !== null && summary.length >= 60) return false;
   return (analysis !== null && analysis.length < 60) || (conclusion !== null && conclusion.length < 30);
 }
 
@@ -495,7 +569,10 @@ function buildSource(group, number) {
 
   return {
     number,
-    title: repairLostCharacters(displayTitle(lead)),
+    title: repairLostCharacters(isBook ? bookSourceTitle(lead) : displayTitle(lead)),
+    book_title: isBook ? cleanBookTitle(lead.doc_title || lead.file_name) : null,
+    edition: isBook ? (lead.edition || null) : null,
+    page_label: isBook ? (lead.page_label || null) : null,
     type_label: sourceTypeLabel(lead.source_table, isBook),
     source_table: isBook ? 'CLA Books' : (lead.source_table || 'Unknown'),
     record_id: lead.record_id,
@@ -504,6 +581,8 @@ function buildSource(group, number) {
     passages,
     excerpt: passages[0].excerpt,
     is_book: isBook,
+    // Book files are served page by page through /api/book-page; the raw file name is not
+    // shown to readers.
     filename: fileName,
     file_name: fileName,
     page_number: pageNumber,
@@ -538,7 +617,7 @@ function buildSource(group, number) {
  * @returns {{answer: string, sources: Array, stats: Object}}
  */
 function finalizeAnswer(answerText, results = [], { keepSourcesSection = false } = {}) {
-  const chunks = Array.isArray(results) ? results : [];
+  const chunks = Array.isArray(results) ? [...results] : [];
   let answer = normalizeAnswerStructure(String(answerText || ''), { keepSourcesSection });
 
   if (!answer.trim() || (isNoAnswer(answer) && answer.length < 400)) {
@@ -572,6 +651,8 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
     }
     markerPlan.push({ start: match.index, end: match.index + run.length, run, chunkIndices: verified });
   }
+
+  pinpointFromSentences(chunks, markerPlan, answer);
 
   // Group the cited chunks into documents and rank the documents by relevance.
   const groups = new Map();
@@ -626,6 +707,10 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
   rebuilt += answer.slice(cursor);
 
   answer = rebuilt
+    // "[1]– [2]" (a range written across markers) reads as two markers.
+    .replace(/\](?:[ \t]*[–—-][ \t]*)\[(?=\d{1,2}\])/g, '][')
+    // Weight tags from the research format ("[Notification]", "[Binding]") are not shown.
+    .replace(/[ \t]*\[(?:primary|binding|persuasive|secondary|notification|circular|commentary|book|article|case\s*law|legislation|statute|regulations?|rules?|expert\s+query|master\s+direction|press\s+release|authoritative|guidance)\b[^\]\d\n]{0,40}\](?!\()/gi, '')
     .replace(/[ \t]+([.,;:])/g, '$1')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\(\s*\)/g, '')
@@ -653,6 +738,9 @@ module.exports = {
   buildContextBlock,
   formatContextPassage,
   isBookResult,
+  provisionOf,
+  bookSourceTitle,
+  documentKey,
   normalizeAnswerStructure,
   stripMetaCommentary,
   isHollowAnswer,

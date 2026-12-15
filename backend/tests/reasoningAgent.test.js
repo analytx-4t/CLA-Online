@@ -57,7 +57,7 @@ test('today is the date in India', () => {
 });
 
 test('the two tools carry the names the prompt uses', () => {
-  assert.deepEqual(TOOLS.map((t) => t.name), ['Pinecone_Vector_Store_DB', 'Pinecone_Vector_Store_DB1']);
+  assert.deepEqual(TOOLS.map((t) => t.name), ['Pinecone_Vector_Store_DB', 'Pinecone_Vector_Store_DB1', 'CLA_Catalogue']);
   // Responses API function tools in strict mode: every property required, nothing else allowed.
   for (const tool of TOOLS) {
     assert.equal(tool.type, 'function');
@@ -281,12 +281,20 @@ test('the Sources section is split off for verification and kept in the final an
 
   // The ordinary answer writer's Sources list is still dropped; a Reasoning Agent answer keeps it.
   assert.ok(!normalizeAnswerStructure(answer).includes('### Sources'));
+  // Weight tags ("[Statute]") are research notes, not shown to the reader.
   const finalized = finalizeAnswer(answer, [ACT_68, RULE_17], { keepSourcesSection: true });
-  assert.ok(finalized.answer.includes('### Sources'));
-  assert.ok(finalized.answer.includes('section 68(1) [Statute] [1]'));
-  assert.ok(finalized.answer.includes('rule 17 [Rules] [2]'));
-  assert.ok(finalized.answer.startsWith('**Position:** Settled'));
+  assert.ok(finalized.answer.includes('section 68(1) [1]'));
+  assert.ok(!finalized.answer.includes('[Statute]'));
   assert.equal(finalized.sources.length, 2);
+
+  // The client's format: no Position line, the short answer becomes the Summary, and the
+  // Sources section goes (the chat lists the cited sources itself).
+  const { enforceAnswerFormat } = require('../answerFormat');
+  const formatted = enforceAnswerFormat(answer).answer;
+  assert.ok(!/Position/.test(formatted));
+  assert.ok(formatted.startsWith('## Summary'));
+  assert.ok(!/### Sources/.test(formatted));
+  assert.ok(formatted.includes('Form SH.9 [2].'));
 });
 
 test('the no-authority reply is the standard one', () => {

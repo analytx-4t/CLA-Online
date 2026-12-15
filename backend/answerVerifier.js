@@ -57,7 +57,7 @@ Rules:
 5. Where two passages give different figures for the same thing and one is a later amendment or newer primary text, a claim using the older figure as the current position is NOT_CURRENT.
 5B. Wording a passage itself says was replaced is not support: the quoted words in "for the words 'X', the words 'Y' shall be substituted", and anything after "prior to substitution it read as". A claim that states X, or the earlier wording, as the law now is NOT_CURRENT. A claim may combine the current text of the instrument with a later amendment only by applying the amendment to that text (the amended words replace the old ones), never by stating both versions as if both applied.
 5A. A claim marked "(cites none)" was written without a citation. If it is a statement of source and a passage states it, give WRONG_SOURCE with that passage in "sources" (primary law first). If it is a statement of source that no passage states, give UNSUPPORTED. If it is reasoning consistent with the passages, give SUPPORTED with "sources": [].
-6. Judge the same proposition the same way wherever it appears: a point that is SUPPORTED in one claim is SUPPORTED when the Overview or the Conclusion repeats it.
+6. Judge the same proposition the same way wherever it appears: a point that is SUPPORTED in one claim is SUPPORTED when the Summary, the Overview or the Conclusion repeats it.
 7. Use only passage numbers that exist.
 
 Reply with JSON only, no prose and no code fence:
@@ -216,7 +216,7 @@ function guardFigures(verdicts, results, question = '') {
   });
 }
 
-const PROTECTED_SECTIONS = ['Overview', 'Conclusion'];
+const PROTECTED_SECTIONS = ['Summary', 'Overview', 'Conclusion'];
 const MIN_SECTION_CHARS = 60;
 
 // [{ name, start, end }] for the "## Heading" sections of an answer.

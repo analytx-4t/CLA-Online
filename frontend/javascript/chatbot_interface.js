@@ -1,2753 +1,1310 @@
-const themeToggle = document.getElementById('themeToggle');
-const newChatButton = document.getElementById('newChatButton');
-const chatWindow = document.getElementById('chatWindow');
-const chatBody = document.querySelector('.chat-body');
-const chatList = document.getElementById('chatList');
-const messageInput = document.getElementById('messageInput');
-const sendBtn = document.getElementById('sendBtn');
-const uploadBtn = document.getElementById('uploadBtn');
-const fileUpload = document.getElementById('fileUpload');
-const welcomeCard = document.getElementById('welcomeCard');
-const sessionSearchInput = document.getElementById('sessionSearchInput');
-const chatPanel = document.getElementById('chatPanel');
-const chatMain = document.querySelector('.chat-main');
+/* CLA Online chat.
+ *
+ * One shared workspace (no sign-in): every chat is saved on the server and visible to everyone
+ * with the link. Answers stream in as they are written; numbered citations open the source
+ * beside the answer with the cited passage highlighted.
+ */
+(function () {
+  'use strict';
 
-let sessions = [];
-let messagesBySession = {};
-let currentSessionId = null;
-let sessionSearchQuery = '';
-let filteredSessionIds = [];
-let searchDebounceTimer = null;
-let isLoadingSessions = false;
-let isLoadingMessages = false;
-let isSendingMessage = false;
-let selectedFiles = [];
-let activeSessionMenuId = null;
-let pendingDeleteSessionId = null;
-let isDeletingSession = false;
-let sessionMenuPortal = null;
-let isAutoScrollEnabled = true; // Track if auto-scroll should be active
-let sidebarResizeActive = false;
-let activeAbortController = null;
+  // ---------------------------------------------------------------------------
+  // Basics
+  // ---------------------------------------------------------------------------
 
-function cleanLoadingText(text) {
-  if (!text) return 'Preparing your response';
-  return text.replace(/\.\.\.$/, '').replace(/\.$/, '').trim();
-}
-
-function setSendButtonState(isProcessing) {
-  if (!sendBtn) return;
-  if (isProcessing) {
-    sendBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="margin-right:5px;"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>Stop';
-    sendBtn.classList.add('stop-btn');
-    sendBtn.setAttribute('aria-label', 'Stop generating response');
-    sendBtn.setAttribute('title', 'Stop generating response');
-  } else {
-    sendBtn.innerHTML = 'Send';
-    sendBtn.classList.remove('stop-btn');
-    sendBtn.setAttribute('aria-label', 'Send message');
-    sendBtn.setAttribute('title', 'Send message');
+  function apiBase() {
+    const configured = String(window.__CLA_API_BASE_URL__ || '').trim();
+    if (configured) return configured.replace(/\/$/, '');
+    if (window.location.protocol === 'file:') return 'http://localhost:3000';
+    if (window.location.port && !['3000', '80', '443'].includes(window.location.port)) {
+      return `${window.location.protocol}//${window.location.hostname}:3000`;
+    }
+    return '';
   }
-}
+  const API = apiBase();
 
-function handleStopGenerating() {
-  if (activeAbortController) {
-    activeAbortController.abort();
-    activeAbortController = null;
-  }
-  const sessionId = activeProcessingSessionId || currentSessionId;
-  const thinkingId = activeProcessingMessageId;
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    app: $('app'), sidebar: $('sidebar'), sidebarToggle: $('sidebarToggle'), sidebarScrim: $('sidebarScrim'),
+    newChat: $('newChatButton'), newChatTop: $('newChatTop'), brandHome: $('brandHome'), search: $('sessionSearchInput'),
+    projectList: $('projectList'), newProject: $('newProjectBtn'), chatList: $('chatList'),
+    navbarChat: $('navbarChat'), chatTitleBtn: $('chatTitleBtn'), chatTitleText: $('chatTitleText'), themeToggle: $('themeToggle'),
+    conversation: $('conversation'), thread: $('thread'), welcome: $('welcome'),
+    composer: $('composer'), input: $('composerInput'), send: $('sendBtn'), examples: $('examples'),
+    uploadBtn: $('uploadBtn'), fileUpload: $('fileUpload'), attachmentPreview: $('attachmentPreview'),
+    panel: $('sourcePanel'), panelNum: $('sourcePanelNum'), panelType: $('sourcePanelType'), panelTitle: $('sourcePanelTitle'),
+    panelClaim: $('sourcePanelClaim'), panelFrame: $('sourceFrame'), panelLoading: $('sourcePanelLoading'),
+    panelOpenTab: $('sourceOpenTab'), panelClose: $('sourceClose'), panelPrev: $('sourcePrev'), panelNext: $('sourceNext'),
+    menu: $('menu'), dialog: $('dialog'), dialogTitle: $('dialogTitle'), dialogText: $('dialogText'), dialogInput: $('dialogInput'),
+    dialogError: $('dialogError'), dialogOk: $('dialogOk'), dialogCancel: $('dialogCancel'), toast: $('toast'),
+  };
 
-  clearProcessingIndicator();
-  isSendingMessage = false;
-  setSendButtonState(false);
+  const ICONS = {
+    more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>',
+    copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></svg>',
+    check: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg>',
+    edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>',
+    retry: '<svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>',
+    up: '<svg viewBox="0 0 24 24"><path d="M7 11v9H4v-9h3Zm0 0 4-7a2 2 0 0 1 3 2l-1 4h5.5a2 2 0 0 1 2 2.4l-1.3 6A2 2 0 0 1 17.2 20H7"/></svg>',
+    down: '<svg viewBox="0 0 24 24"><path d="M17 13V4h3v9h-3Zm0 0-4 7a2 2 0 0 1-3-2l1-4H5.5a2 2 0 0 1-2-2.4l1.3-6A2 2 0 0 1 6.8 4H17"/></svg>',
+    download: '<svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
+    word: '<svg viewBox="0 0 24 24"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8l-5-5Z"/><path d="M14 3v5h5M8 12l1.5 6 2.5-5 2.5 5 1.5-6"/></svg>',
+    pdf: '<svg viewBox="0 0 24 24"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8l-5-5Z"/><path d="M14 3v5h5M8.5 17v-5h1.5a1.5 1.5 0 0 1 0 3H8.5"/></svg>',
+    chevron: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+    arrow: '<svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
+    trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
+    pencil: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4Z"/></svg>',
+    folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>',
+    folderOut: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/><path d="M9 13h6"/></svg>',
+    plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    link: '<svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>',
+    md: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15V9l2.5 3L12 9v6M17 9v6M15 13l2 2 2-2"/></svg>',
+  };
 
-  if (sessionId && thinkingId && messagesBySession[sessionId]) {
-    messagesBySession[sessionId] = messagesBySession[sessionId].filter(m => m.message_id !== thinkingId);
-    messagesBySession[sessionId].push({
-      message_id: 'stopped-' + Date.now(),
-      session_id: sessionId,
-      role: 'assistant',
-      content: 'Generation stopped by user.',
-      created_at: nowISO(),
-      metadata: { isStopped: true }
+  const state = {
+    config: null,
+    sessions: [],
+    projects: [],
+    current: null,           // { session_id, title, project_id }
+    messages: [],            // rendered messages of the open chat
+    busy: false,
+    searchQuery: '',
+    searchResults: null,
+    expandedProjects: new Set(JSON.parse(localStorage.getItem('cla-open-projects') || '[]')),
+    pendingProjectId: null,  // project of a chat started from a project's "New chat"
+    attachments: [],
+    panel: null,             // { msgIndex, number }
+    renameId: null,
+  };
+
+  function uuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+      const r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
     });
   }
 
-  renderSessions();
-  renderMessages();
-  updateWelcomeCard();
-}
-
-function getApiBaseUrl() {
-  const configuredBaseUrl = (window.__CLA_API_BASE_URL__ || '').toString().trim();
-  if (configuredBaseUrl) {
-    return configuredBaseUrl.replace(/\/$/, '');
+  function escapeHtml(text) {
+    return String(text == null ? '' : text)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  // If served from a static web server on non-3000 port (e.g. 8080, 8081, 5173), redirect API requests to Node backend on port 3000
-  if (window.location.port && window.location.port !== '3000') {
-    return `${window.location.protocol}//${window.location.hostname}:3000`;
+  async function api(path, options = {}) {
+    const init = { method: options.method || 'GET', headers: {} };
+    if (options.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(options.body);
+    }
+    const res = await fetch(`${API}${path}`, init);
+    let data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (!res.ok) {
+      const error = new Error((data && data.error) || `Request failed (${res.status})`);
+      error.status = res.status;
+      throw error;
+    }
+    return data;
   }
 
-  if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-    return 'http://localhost:3000';
-  }
-  return window.location.origin && window.location.origin !== 'null' ? window.location.origin : 'http://localhost:3000';
-}
-
-function getCurrentUserId() {
-  let userId = localStorage.getItem('cla-user-id');
-  if (!userId) {
-    userId = 'user-' + generateId();
-    localStorage.setItem('cla-user-id', userId);
-  }
-  return userId;
-}
-
-function getSessionIdentifier(session) {
-  if (!session || typeof session !== 'object') return null;
-  return session.session_id || session.sessionId || session.id || session._id || null;
-}
-
-function getSessionOwnerId(session) {
-  if (!session || typeof session !== 'object') return null;
-  return session.user_id || session.userId || session.owner_id || session.created_by || session.email || session.username || null;
-}
-
-const SESSION_STATUS = {
-  ACTIVE: 'active',
-  ARCHIVED: 'archived',
-};
-
-function generateId() {
-  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
-    return window.crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (character) => {
-    const randomValue = Math.floor(Math.random() * 16);
-    const value = character === 'x' ? randomValue : (randomValue & 0x3 | 0x8);
-    return value.toString(16);
-  });
-}
-
-function generateSessionId() {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = new Uint8Array(12);
-  window.crypto.getRandomValues(bytes);
-  const chunks = Array.from({ length: 3 }, (_, index) => {
-    const start = index * 4;
-    return Array.from(bytes.slice(start, start + 4), (byte) => alphabet[byte % alphabet.length]).join('');
-  });
-  return `CLA-${chunks.join('-')}`;
-}
-
-function nowISO() {
-  return new Date().toISOString();
-}
-
-function ensureMessageTimestamp(message) {
-  if (!message || typeof message !== 'object') return null;
-
-  const timestampValue = message.timestamp || message.created_at || message.updated_at;
-  if (timestampValue) {
-    if (!message.created_at) message.created_at = timestampValue;
-    if (!message.timestamp) message.timestamp = timestampValue;
-    return timestampValue;
+  let toastTimer = null;
+  function toast(message) {
+    el.toast.textContent = message;
+    el.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.toast.hidden = true; }, 2400);
   }
 
-  const createdAt = nowISO();
-  message.created_at = createdAt;
-  message.timestamp = createdAt;
-  return createdAt;
-}
-
-function formatMessageTimestamp(message) {
-  const timestampValue = ensureMessageTimestamp(message);
-  if (!timestampValue) return '';
-
-  const date = new Date(timestampValue);
-  if (Number.isNaN(date.getTime())) return '';
-
-  return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-}
-
-let activeTypingIntervals = [];
-let messagesToAnimate = new Set();
-let activeProgressPollTimer = null;
-let activeProgressRequestId = null;
-let activeProgressStageIndex = 0;
-let activeProcessingSessionId = null;
-let activeProcessingMessageId = null;
-
-function clearTypingIntervals() {
-  activeTypingIntervals.forEach(clearInterval);
-  activeTypingIntervals = [];
-}
-
-function clearProcessingIndicator() {
-  if (activeProgressPollTimer) {
-    clearInterval(activeProgressPollTimer);
-    activeProgressPollTimer = null;
+  function formatTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const today = new Date();
+    const sameDay = d.toDateString() === today.toDateString();
+    const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (sameDay) return time;
+    return `${d.toLocaleDateString([], { day: 'numeric', month: 'short', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' })}, ${time}`;
   }
-  activeProgressRequestId = null;
-  activeProgressStageIndex = 0;
-  activeProcessingSessionId = null;
-  activeProcessingMessageId = null;
-}
 
-function updateThinkingMessage(sessionId, messageId, messageText, stageIndex) {
-  const sessionMessages = messagesBySession[sessionId] || [];
-  const thinkingMessage = sessionMessages.find(message => message.message_id === messageId);
-  if (!thinkingMessage) return false;
+  // ---------------------------------------------------------------------------
+  // Markdown (escaped first; only the markup below is produced)
+  // ---------------------------------------------------------------------------
 
-  thinkingMessage.metadata = thinkingMessage.metadata || {};
-  thinkingMessage.metadata.isThinking = true;
-  thinkingMessage.metadata.processingStage = stageIndex;
-  thinkingMessage.content = cleanLoadingText(messageText);
-  return true;
-}
+  const DISCLAIMER_RE = /not legal advice/i;
 
-function startBackendProgressPolling(sessionId, messageId, requestId) {
-  clearProcessingIndicator();
+  function inline(text) {
+    let s = escapeHtml(text);
+    const tokens = [];
+    const keep = (html) => `\u0000${tokens.push(html) - 1}\u0000`;
+    // Clickable suggested question: [question](#ask)
+    s = s.replace(/\[([^\]\n]{3,300})\]\(#ask\)/g, (_, q) => keep(`<button type="button" class="ask-link" data-ask="${q}">${q}</button>`));
+    s = s.replace(/\[([^\]\n]{1,200})\]\((https?:\/\/[^)\s]+)\)/g, (_, label, url) => keep(`<a href="${url}" target="_blank" rel="noopener">${label}</a>`));
+    s = s.replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${code}</code>`));
+    s = s.replace(/==([^=\n]+)==/g, '<mark>$1</mark>');
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[\s(])\*([^*\s][^*\n]*?)\*(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>');
+    // Citation markers [1] [2]: one or two digits, never a law-report year such as [2013].
+    s = s.replace(/\[(\d{1,2})\]/g, (_, n) => `<button type="button" class="cite" data-n="${n}" aria-label="Source ${n}">${n}</button>`);
+    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+    return s;
+  }
 
-  const sessionMessages = messagesBySession[sessionId] || [];
-  const thinkingMessage = sessionMessages.find(message => message.message_id === messageId);
-  if (!thinkingMessage) return;
+  function renderMarkdown(markdown) {
+    const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    let para = [];
+    let list = null; // { type: 'ul'|'ol', items: [] }
+    let quote = [];
 
-  thinkingMessage.metadata = thinkingMessage.metadata || {};
-  thinkingMessage.metadata.isThinking = true;
-  thinkingMessage.metadata.processingStage = 0;
-  thinkingMessage.content = cleanLoadingText('Preparing your response');
+    const flushPara = () => {
+      if (!para.length) return;
+      const text = para.join(' ');
+      out.push(`<p${DISCLAIMER_RE.test(text) ? ' class="note"' : ''}>${inline(text)}</p>`);
+      para = [];
+    };
+    const flushList = () => {
+      if (!list) return;
+      out.push(`<${list.type}>${list.items.map((item) => `<li>${inline(item)}</li>`).join('')}</${list.type}>`);
+      list = null;
+    };
+    const flushQuote = () => {
+      if (!quote.length) return;
+      out.push(`<blockquote>${inline(quote.join(' '))}</blockquote>`);
+      quote = [];
+    };
+    const flushAll = () => { flushPara(); flushList(); flushQuote(); };
 
-  activeProcessingSessionId = sessionId;
-  activeProcessingMessageId = messageId;
-  activeProgressRequestId = requestId;
-  activeProgressStageIndex = 0;
-
-  renderMessages();
-
-  const pollProgress = async () => {
-    if (!activeProgressRequestId || !activeProcessingSessionId) return;
-
-    try {
-      const response = await fetch(`${getApiBaseUrl()}/api/ask/progress/${encodeURIComponent(activeProgressRequestId)}`, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': getCurrentUserId(),
-        },
-      });
-
-      if (!response.ok) {
-        return;
+    for (let i = 0; i < lines.length; i += 1) {
+      const raw = lines[i];
+      const line = raw.trim();
+      if (!line) { flushAll(); continue; }
+      let m;
+      if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*$/))) {
+        flushAll();
+        const level = m[1].length <= 2 ? 2 : 3;
+        out.push(`<h${level}>${inline(m[2])}</h${level}>`);
+        continue;
       }
+      if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) { flushAll(); out.push('<hr>'); continue; }
+      if (/^\|.*\|$/.test(line) && i + 1 < lines.length && /^\|?\s*:?-{2,}/.test(lines[i + 1].trim())) {
+        flushAll();
+        const cells = (row) => row.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+        const head = cells(line);
+        i += 1;
+        const rows = [];
+        while (i + 1 < lines.length && /^\|.*\|$/.test(lines[i + 1].trim())) { i += 1; rows.push(cells(lines[i])); }
+        out.push(`<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
+        continue;
+      }
+      if ((m = line.match(/^[-*•]\s+(.*)$/))) {
+        flushPara(); flushQuote();
+        if (!list || list.type !== 'ul') { flushList(); list = { type: 'ul', items: [] }; }
+        list.items.push(m[1]);
+        continue;
+      }
+      if ((m = line.match(/^\d{1,3}[.)]\s+(.*)$/))) {
+        flushPara(); flushQuote();
+        if (!list || list.type !== 'ol') { flushList(); list = { type: 'ol', items: [] }; }
+        list.items.push(m[1]);
+        continue;
+      }
+      if ((m = line.match(/^>\s?(.*)$/))) { flushPara(); flushList(); quote.push(m[1]); continue; }
+      if (list && /^\s{2,}\S/.test(raw)) { list.items[list.items.length - 1] += ` ${line}`; continue; }
+      flushList(); flushQuote();
+      para.push(line);
+    }
+    flushAll();
+    return out.join('\n');
+  }
 
-      const progress = await response.json();
-      const stageIndex = Number(progress?.stageIndex || progress?.stage || 0);
-      const messageText = cleanLoadingText(progress?.message || 'Preparing your response');
-      const isCompleted = progress?.status === 'completed' || progress?.currentStage === 'completed' || stageIndex >= 5;
+  // While an answer is being written: hide the raw passage markers and the parts the final
+  // answer drops (Position line, Route map, Sources list).
+  function cleanDraft(text) {
+    const lines = String(text || '').replace(/\[\s*Sources?\s*\d{1,2}(?:\s*(?:,|;|-|–|and)\s*(?:Sources?\s*)?\d{1,2})*\s*\]/gi, '').split('\n');
+    const kept = [];
+    let skipping = false;
+    for (const line of lines) {
+      const bare = line.trim().replace(/^#+\s*/, '').replace(/^\*\*|\*\*:?$/g, '').replace(/:$/, '').trim();
+      if (/^(route\s*map|sources?(\s+used)?|authorities)$/i.test(bare)) { skipping = true; continue; }
+      if (skipping && /^#{1,3}\s/.test(line.trim())) skipping = false;
+      if (skipping) continue;
+      if (/^\s*(?:[-*]\s*)?(?:\*\*)?\s*(?:legal\s+)?position\s*(?:\*\*)?\s*[:\-–—]/i.test(line)) continue;
+      kept.push(line.replace(/^\s*\*\*short answer:?\*\*:?\s*/i, '## Summary\n'));
+    }
+    return kept.join('\n');
+  }
 
-      if (!Number.isFinite(stageIndex) || stageIndex <= activeProgressStageIndex) {
-        if (isCompleted) {
-          clearProcessingIndicator();
+  // ---------------------------------------------------------------------------
+  // Theme, sidebar
+  // ---------------------------------------------------------------------------
+
+  function setTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    try { localStorage.setItem('cla-theme', theme); } catch (_) { /* private mode */ }
+    if (state.panel) reloadPanelTheme();
+  }
+  el.themeToggle.addEventListener('click', () => {
+    setTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+  });
+
+  const isMobile = () => window.matchMedia('(max-width: 820px)').matches;
+  function toggleSidebar(force) {
+    if (isMobile()) {
+      const open = force !== undefined ? force : !document.documentElement.classList.contains('sidebar-open');
+      document.documentElement.classList.toggle('sidebar-open', open);
+      el.sidebarScrim.hidden = !open;
+      return;
+    }
+    const collapsed = force !== undefined ? !force : !document.documentElement.classList.contains('sidebar-collapsed');
+    document.documentElement.classList.toggle('sidebar-collapsed', collapsed);
+    try { localStorage.setItem('cla-sidebar', collapsed ? 'collapsed' : 'open'); } catch (_) { /* ignore */ }
+  }
+  el.sidebarToggle.addEventListener('click', () => toggleSidebar());
+  el.sidebarScrim.addEventListener('click', () => toggleSidebar(false));
+
+  // ---------------------------------------------------------------------------
+  // Workspace: chats and projects
+  // ---------------------------------------------------------------------------
+
+  async function loadWorkspace() {
+    try {
+      const data = await api('/api/workspace');
+      state.sessions = data.sessions || [];
+      state.projects = data.projects || [];
+      renderSidebar();
+      if (state.current) {
+        const fresh = state.sessions.find((s) => s.session_id === state.current.session_id);
+        if (fresh) {
+          state.current = { ...state.current, ...fresh };
+          renderChatTitle();
         }
-        return;
-      }
-
-      if (updateThinkingMessage(sessionId, messageId, messageText, stageIndex)) {
-        activeProgressStageIndex = stageIndex;
-        renderMessages();
       }
     } catch (error) {
-      // Ignore polling failures and keep the fallback loading message visible.
+      console.warn('Could not load chats', error);
     }
-  };
-
-  void pollProgress();
-  activeProgressPollTimer = setInterval(() => {
-    void pollProgress();
-  }, 250);
-}
-
-function createSession({ title, user_id = getCurrentUserId(), status = SESSION_STATUS.ACTIVE } = {}) {
-  const sessionId = generateSessionId();
-  const timestamp = nowISO();
-  return {
-    session_id: sessionId,
-    user_id,
-    title: title || 'New chat',
-    mode: 'chat',
-    created_at: timestamp,
-    updated_at: timestamp,
-    last_message_at: timestamp,
-    message_count: 0,
-    status,
-    isDraft: false,
-  };
-}
-
-function createDraftSession({ title, user_id = getCurrentUserId(), status = SESSION_STATUS.ACTIVE } = {}) {
-  const sessionId = generateSessionId();
-  const timestamp = nowISO();
-  return {
-    session_id: sessionId,
-    user_id,
-    title: title || 'New chat',
-    mode: 'chat',
-    created_at: timestamp,
-    updated_at: timestamp,
-    last_message_at: timestamp,
-    message_count: 0,
-    status,
-    isDraft: true,
-  };
-}
-
-function createMessage(sessionId, role, content) {
-  const existing = messagesBySession[sessionId] || [];
-  return {
-    message_id: generateId(),
-    session_id: sessionId,
-    user_id: getCurrentUserId(),
-    role,
-    content,
-    created_at: nowISO(),
-    sequence_number: existing.length + 1,
-    metadata: {
-      sources: [],
-      citations: [],
-      model: null,
-    },
-  };
-}
-
-function normalizePersistedSession(session, fallbackSession) {
-  return {
-    ...fallbackSession,
-    ...session,
-    session_id: getSessionIdentifier(session) || fallbackSession.session_id,
-    user_id: getSessionOwnerId(session) || fallbackSession.user_id,
-  };
-}
-
-async function persistSession(sessionPayload) {
-  const persistedSession = await createChatSession(sessionPayload);
-  return normalizePersistedSession(persistedSession, sessionPayload);
-}
-
-function getCurrentSession() {
-  return sessions.find(session => session.session_id === currentSessionId) || null;
-}
-
-function getSessionMessages(session) {
-  if (!session || !session.session_id) return [];
-  return messagesBySession[session.session_id] || [];
-}
-
-function isEmptyDraftSession(session) {
-  if (!session || !session.isDraft) return false;
-  const messages = getSessionMessages(session);
-  return !messages.some(message => message.role === 'user');
-}
-
-function discardEmptyDraftSession(sessionIdToKeep = null) {
-  const draftSessions = sessions.filter(session => isEmptyDraftSession(session) && session.session_id !== sessionIdToKeep);
-  if (!draftSessions.length) return false;
-
-  draftSessions.forEach(session => {
-    delete messagesBySession[session.session_id];
-  });
-  sessions = sessions.filter(session => !draftSessions.some(draft => draft.session_id === session.session_id));
-
-  if (currentSessionId && draftSessions.some(session => session.session_id === currentSessionId) && currentSessionId !== sessionIdToKeep) {
-    currentSessionId = null;
   }
-  return true;
-}
 
-function getMessagesForSession(sessionId) {
-  return messagesBySession[sessionId] || [];
-}
-
-function setCurrentSession(sessionId) {
-  currentSessionId = sessionId;
-  if (!messagesBySession[sessionId]) {
-    messagesBySession[sessionId] = [];
+  function dateGroup(iso) {
+    const d = new Date(iso || 0);
+    const start = new Date(); start.setHours(0, 0, 0, 0);
+    const day = 86400000;
+    if (d >= start) return 'Today';
+    if (d >= new Date(start - day)) return 'Yesterday';
+    if (d >= new Date(start - 7 * day)) return 'Previous 7 days';
+    if (d >= new Date(start - 30 * day)) return 'Previous 30 days';
+    return d.toLocaleDateString([], { month: 'long', year: 'numeric' });
   }
-}
 
-function applyTheme(theme) {
-  if (theme === 'dark') {
-    document.documentElement.setAttribute('data-theme', 'dark');
-    themeToggle.innerHTML = '☾';
-  } else {
-    document.documentElement.removeAttribute('data-theme');
-    themeToggle.innerHTML = '☀';
+  function chatRow(session) {
+    const active = state.current && state.current.session_id === session.session_id;
+    if (state.renameId === session.session_id) {
+      return `<div class="row active" data-id="${escapeHtml(session.session_id)}"><input class="row-rename" data-rename="${escapeHtml(session.session_id)}" value="${escapeHtml(session.title)}" maxlength="80" aria-label="Chat name"></div>`;
+    }
+    return `<div class="row${active ? ' active' : ''}" role="listitem" data-id="${escapeHtml(session.session_id)}">
+      <button type="button" class="row-link" data-open="${escapeHtml(session.session_id)}" title="${escapeHtml(session.title)}${session.last_message_at ? ` · ${escapeHtml(formatTime(session.last_message_at))}` : ''}"><span class="row-text">${escapeHtml(session.title || 'New chat')}</span></button>
+      <button type="button" class="row-more" data-chat-menu="${escapeHtml(session.session_id)}" aria-label="Options for ${escapeHtml(session.title)}">${ICONS.more}</button>
+    </div>`;
   }
-}
 
-const savedTheme = localStorage.getItem('cla-theme') || 'light';
-applyTheme(savedTheme);
+  function renderSidebar() {
+    // Projects
+    el.projectList.innerHTML = state.projects.map((project) => {
+      const open = state.expandedProjects.has(project.project_id);
+      const chats = state.sessions.filter((s) => s.project_id === project.project_id);
+      return `<div class="project" data-project="${escapeHtml(project.project_id)}">
+        <div class="row">
+          <button type="button" class="row-link" data-toggle-project="${escapeHtml(project.project_id)}" aria-expanded="${open}">
+            ${ICONS.folder}<span class="row-text">${escapeHtml(project.name)}</span>
+          </button>
+          <button type="button" class="row-more" data-project-menu="${escapeHtml(project.project_id)}" aria-label="Options for project ${escapeHtml(project.name)}">${ICONS.more}</button>
+        </div>
+        ${open ? `<div class="project-chats">
+          <div class="row"><button type="button" class="row-link" data-project-new="${escapeHtml(project.project_id)}">${ICONS.plus}<span class="row-text">New chat in this project</span></button></div>
+          ${chats.map(chatRow).join('') || '<div class="project-empty">No chats yet</div>'}
+        </div>` : ''}
+      </div>`;
+    }).join('') || '<div class="project-empty">Group related chats in a project.</div>';
 
-themeToggle?.addEventListener('click', () => {
-  const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-  applyTheme(current);
-  localStorage.setItem('cla-theme', current);
-});
-
-// Listen for theme changes from other tabs/windows or Citation page
-window.addEventListener('storage', (event) => {
-  if (event.key === 'cla-theme' && event.newValue) {
-    applyTheme(event.newValue);
-  }
-});
-
-function escapeHTML(value) {
-  if (value === null || value === undefined) return '';
-  return String(value).replace(/[&<>"]+/g, match => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[match]));
-}
-
-function formatMarkdown(text) {
-  if (!text) return '';
-
-  // Normalize carriage returns to standard newlines
-  text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
-  // Escape HTML first to prevent injection
-  let html = escapeHTML(text);
-
-  // Parse tables
-  const lines = html.split('\n');
-  let inTable = false;
-  let tableRows = [];
-  let processedLines = [];
-
-  for (let line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-      if (!inTable) {
-        inTable = true;
-        tableRows = [];
-      }
-      tableRows.push(trimmed);
+    // Chats (search results, or everything not in a project grouped by date)
+    let html = '';
+    if (state.searchResults) {
+      html += '<div class="group-label">Search results</div>';
+      html += state.searchResults.map(chatRow).join('') || '<div class="empty-list">No chats match your search.</div>';
     } else {
-      if (inTable) {
-        processedLines.push(buildHTMLTable(tableRows));
-        inTable = false;
+      const loose = state.sessions.filter((s) => !s.project_id || !state.projects.some((p) => p.project_id === s.project_id));
+      let lastGroup = null;
+      for (const session of loose) {
+        const group = dateGroup(session.last_message_at || session.updated_at);
+        if (group !== lastGroup) { html += `<div class="group-label">${escapeHtml(group)}</div>`; lastGroup = group; }
+        html += chatRow(session);
       }
-      processedLines.push(line);
+      if (!loose.length) html = '<div class="empty-list">Your chats will appear here.</div>';
     }
-  }
-  if (inTable) {
-    processedLines.push(buildHTMLTable(tableRows));
-  }
-
-  html = processedLines.join('\n');
-
-  // Parse headings (from h6 down to h1). "##" is a main heading of the answer (Overview,
-  // Analysis, Conclusion); "###" and deeper are sub-headings and are styled differently.
-  html = html.replace(/^\s*###### (.*?)$/gm, '<h6 class="answer-subheading">$1</h6>');
-  html = html.replace(/^\s*##### (.*?)$/gm, '<h5 class="answer-subheading">$1</h5>');
-  html = html.replace(/^\s*#### (.*?)$/gm, '<h4 class="answer-subheading">$1</h4>');
-  html = html.replace(/^\s*### (.*?)$/gm, '<h3 class="answer-subheading">$1</h3>');
-  html = html.replace(/^\s*## (.*?)$/gm, '<h2 class="answer-heading">$1</h2>');
-  html = html.replace(/^\s*# (.*?)$/gm, '<h1 class="answer-heading">$1</h1>');
-
-  // Parse lists (unordered)
-  html = html.replace(/^\s*[\-\*]\s+(.*?)$/gm, '<li>$1</li>');
-  html = html.replace(/(<li>.*?<\/li>)/gs, '<ul>$1</ul>');
-  html = html.replace(/<\/ul>\s*<ul>/g, '');
-
-  // Parse lists (ordered)
-  html = html.replace(/^\s*\d+\.\s+(.*?)$/gm, '<li>$1</li>');
-  html = html.replace(/(<li>.*?<\/li>)/gs, '<ol>$1</ol>');
-  html = html.replace(/<\/ol>\s*<ol>/g, '');
-
-  // Parse bold, italic, code, highlights, blockquotes
-  html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/\*(.*?)\*/g, '<em>$1</em>');
-  html = html.replace(/`(.*?)`/g, '<code>$1</code>');
-  html = html.replace(/==(.*?)==/g, '<mark class="answer-highlight">$1</mark>');
-  html = html.replace(/^\s*>\s*(.*?)$/gm, '<blockquote class="cited-quote-block">$1</blockquote>');
-
-  // Citation markers: [1], [1][2] -> numbered buttons, one per source. The number is the
-  // source's number in the list under the answer.
-  // One or two digits only, so law-report years such as [2021] are never read as a marker.
-  html = html.replace(/\s*((?:\[\d{1,2}\])+)/g, (match, run) => {
-    const numbers = [...new Set((run.match(/\d+/g) || []).map(n => parseInt(n, 10)).filter(n => n > 0))];
-    if (!numbers.length) return match;
-    const buttons = numbers
-      .map(n => `<button type="button" class="cite-ref" data-source-number="${n}" title="View source ${n}" aria-label="Source ${n}">${n}</button>`)
-      .join('');
-    return `<span class="cite-ref-group">${buttons}</span>`;
-  });
-
-  // Handle carriage returns
-  html = html.replace(/(<\/h[1-6]>)\n+/g, '$1');
-  html = html.replace(/\n\n/g, '<p></p>');
-  html = html.replace(/\n/g, '<br>');
-
-  return html;
-}
-
-
-// ---------------------------------------------------------------------------
-// Citations: what the chat shows for a message
-// ---------------------------------------------------------------------------
-
-const SOURCE_TYPE_LABELS = [
-  [/legis/i, 'Legislation'],
-  [/case/i, 'Case law'],
-  [/notif/i, 'Notification'],
-  [/circ/i, 'Circular'],
-  [/comm/i, 'Commentary'],
-  [/proc/i, 'Procedure'],
-  [/art/i, 'Article'],
-  [/query/i, 'Expert query'],
-  [/book/i, 'Book']
-];
-
-function isBookSource(s) {
-  return Boolean(s && (s.is_book || s.source_table === 'CLA Books' || /^Pinecone(_Books)?$/.test(s.database_source || '')));
-}
-
-function sourceTypeLabel(s) {
-  if (s.type_label) return s.type_label;
-  if (isBookSource(s)) return 'Book';
-  const table = String(s.source_table || '');
-  const found = SOURCE_TYPE_LABELS.find(([pattern]) => pattern.test(table));
-  return found ? found[1] : (table || 'Source');
-}
-
-const MARKER_RUN_PATTERN = /\s*(?:\[\s*(?:Sources?\s*)?\d{1,2}(?:\s*,\s*(?:Sources?\s*)?\d{1,2})*\s*\]\s*)+/gi;
-const MAIN_ANSWER_HEADINGS = ['overview', 'analysis', 'conclusion'];
-const LEGACY_UNCITED_SOURCES = 5;
-
-// Headings of answers saved before the numbered format: bold lines -> "##" / "###".
-function normalizeLegacyHeadings(content) {
-  const out = [];
-  let skipping = false;
-  for (const line of String(content || '').replace(/\r\n?/g, '\n').split('\n')) {
-    const trimmed = line.trim();
-    const bare = trimmed.replace(/^#{1,6}\s*/, '').replace(/^(?:\*\*|__)(.*?)(?:\*\*|__)\s*:?$/, '$1').replace(/\s*:$/, '').trim();
-    const isHeadingLine = /^#{1,6}\s+\S/.test(trimmed) || (/^(?:\*\*|__)[^*_].*?(?:\*\*|__)\s*:?$/.test(trimmed) && trimmed.length <= 140 && !/[.;]$/.test(bare));
-    const isMain = MAIN_ANSWER_HEADINGS.includes(bare.toLowerCase()) && trimmed.length <= bare.length + 8;
-    if (/^sources?(?:\s+used)?$/i.test(bare) && trimmed.length <= bare.length + 8) {
-      skipping = true;
-      continue;
-    }
-    if (skipping) {
-      if (trimmed.includes('not legal advice')) {
-        skipping = false;
-        out.push(trimmed);
-      }
-      continue;
-    }
-    if (isMain) out.push(`## ${bare.charAt(0).toUpperCase()}${bare.slice(1).toLowerCase()}`);
-    else if (isHeadingLine) out.push(`### ${bare}`);
-    else out.push(line);
-  }
-  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-
-// Source names in older chats were stored as indexed: book file names ("..._PRINT") and
-// case names without spaces around "v.". Show them the way new answers do.
-function cleanLegacyTitle(s) {
-  let title = String(s.title || s.law_title || s.filename || '').replace(/\s+/g, ' ').trim();
-  if (isBookSource(s)) {
-    return title.replace(/\.pdf$/i, '').replace(/_PRINT(?:\s*\(\d+\))?(?:_\d+)?$/i, '').replace(/_/g, ' ').trim();
-  }
-  if (/case/i.test(s.source_table || '') && !/\s(?:v|vs|versus)\.?\s/i.test(title)) {
-    title = title.replace(/([A-Za-z.)])\s*(v\.|V\.)\s*(?=[A-Z(])/, '$1 $2 ').replace(/\s+/g, ' ').trim();
-  }
-  return title;
-}
-
-// Answers saved before the numbered format list every retrieved chunk and cite them as
-// [Source N]. Show them the new way: only the cited sources, numbered to match the text.
-function convertLegacyCitations(content, rawSources) {
-  const sources = rawSources.filter(s => s && typeof s === 'object');
-  const text = normalizeLegacyHeadings(content);
-  const keyOf = (s) => (isBookSource(s)
-    ? `book|${s.file_name || s.filename || s.title}|${s.page_number || s.parent_id || ''}`
-    : `${s.source_table}|${s.record_id}`);
-
-  const citedIndexSet = new Set();
-  text.replace(MARKER_RUN_PATTERN, (run) => {
-    (run.match(/\d{1,2}/g) || []).forEach(n => {
-      const idx = Number(n) - 1;
-      if (idx >= 0 && idx < sources.length) citedIndexSet.add(idx);
-    });
-    return run;
-  });
-
-  const hadMarkers = citedIndexSet.size > 0;
-  const orderedIndices = hadMarkers
-    ? [...citedIndexSet].sort((a, b) => a - b)
-    : sources.map((_, idx) => idx);
-
-  const groups = [];
-  const groupByKey = new Map();
-  for (const idx of orderedIndices) {
-    const s = sources[idx];
-    const key = keyOf(s);
-    if (!groupByKey.has(key)) {
-      if (!hadMarkers && groups.length >= LEGACY_UNCITED_SOURCES) continue;
-      const group = { key, lead: s, passages: [] };
-      groupByKey.set(key, group);
-      groups.push(group);
-    }
-    // Old excerpts can start with the tail of the stored chunk header ("... | File: x.htm] ").
-    const excerpt = String(s.excerpt || s.chunk_text || s.content || s.text || '')
-      .replace(/^[^\]]{0,400}\|\s*(?:File|Sections?|Section|Court|Judge|Subject):[^\]]*\]\s*/, '');
-    if (excerpt) groupByKey.get(key).passages.push({ embedding_id: null, excerpt });
+    el.chatList.innerHTML = html;
+    const renameInput = document.querySelector('[data-rename]');
+    if (renameInput) { renameInput.focus(); renameInput.select(); }
   }
 
-  const numberByIndex = new Map();
-  groups.forEach((group, i) => {
-    sources.forEach((s, idx) => {
-      if (keyOf(s) === group.key) numberByIndex.set(idx, i + 1);
-    });
-  });
-
-  const rewritten = text.replace(MARKER_RUN_PATTERN, (run) => {
-    const numbers = [...new Set((run.match(/\d{1,2}/g) || [])
-      .map(n => numberByIndex.get(Number(n) - 1))
-      .filter(Boolean))].sort((a, b) => a - b);
-    const trailing = (run.match(/\s+$/) || [''])[0];
-    return numbers.length ? ` ${numbers.map(n => `[${n}]`).join('')}${trailing}` : trailing;
-  }).replace(/[ \t]+([.,;:])/g, '$1');
-
-  return {
-    content: rewritten,
-    sources: groups.map((group, i) => ({
-      ...group.lead,
-      number: i + 1,
-      title: cleanLegacyTitle(group.lead),
-      type_label: sourceTypeLabel(group.lead),
-      passages: group.passages,
-      excerpt: group.passages.length ? group.passages[0].excerpt : '',
-      is_legacy: true
-    }))
-  };
-}
-
-// The text and source list to render for an assistant message (computed once per message).
-function getDisplayData(message) {
-  const rawContent = message.content || '';
-  if (message._display && message._display.forContent === rawContent) return message._display;
-
-  const meta = message.metadata || {};
-  const rawSources = Array.isArray(meta.sources) ? meta.sources.filter(s => s && typeof s === 'object') : [];
-  const isNumbered = meta.citationFormat === 'numbered' || rawSources.some(s => Number.isFinite(s.number));
-
-  let display;
-  if (/could not find authority/i.test(rawContent) && rawContent.length < 400) {
-    display = { content: rawContent, sources: [] };
-  } else if (isNumbered || meta.isError || meta.isThinking) {
-    display = { content: rawContent, sources: rawSources };
-  } else {
-    display = convertLegacyCitations(rawContent, rawSources);
-  }
-  display.forContent = rawContent;
-  message._display = display;
-  return display;
-}
-
-// Markers that point at a source that is not in the list are dropped, never shown dead.
-function sanitizeCitations(text, maxIndex) {
-  if (!text) return '';
-  return text.replace(/\s*\[(\d{1,2})\]/g, (match, n) => (maxIndex && Number(n) >= 1 && Number(n) <= maxIndex ? match : ''));
-}
-
-// Old chats hold legislation sources under a wrong Act name (an indexing fault since fixed
-// on the server). Their correct names are fetched once and applied to the source list.
-const legislationTitleCache = new Map();
-
-async function correctLegacyLegislationTitles(message) {
-  const display = message._display;
-  if (!display || display.titlesChecked) return false;
-  display.titlesChecked = true;
-  const targets = display.sources.filter(s => s.is_legacy && /legis/i.test(s.source_table || '') && (s.file_name || s.filename));
-  if (!targets.length) return false;
-
-  const missing = [...new Set(targets.map(s => String(s.file_name || s.filename).toLowerCase()))]
-    .filter(file => !legislationTitleCache.has(file));
-  if (missing.length) {
-    try {
-      const response = await fetch(`${getApiBaseUrl()}/api/legislation-titles?files=${encodeURIComponent(missing.join(','))}`);
-      if (response.ok) {
-        const data = await response.json();
-        missing.forEach(file => legislationTitleCache.set(file, (data.titles && data.titles[file]) || null));
-      }
-    } catch (error) {
-      console.warn('[Citations] Could not load legislation titles:', error);
-    }
-  }
-
-  let changed = false;
-  targets.forEach(s => {
-    const title = legislationTitleCache.get(String(s.file_name || s.filename).toLowerCase());
-    if (title && title !== s.title) {
-      s.title = title;
-      changed = true;
-    }
-  });
-  return changed;
-}
-
-function buildHTMLTable(rows) {
-  if (rows.length < 2) return rows.join('\n');
-
-  const parseCells = (row) => row.split('|').slice(1, -1).map(c => c.trim());
-  const headerCells = parseCells(rows[0]);
-  const separatorCells = parseCells(rows[1]);
-
-  const hasHeaders = separatorCells.every(c => c.startsWith('-') || c.endsWith('-'));
-  let startIdx = 1;
-  let headers = [];
-
-  if (hasHeaders) {
-    headers = headerCells;
-    startIdx = 2;
-  } else {
-    headers = headerCells.map(() => '');
-    startIdx = 0;
-  }
-
-  let tableHtml = '<div class="table-container"><table>';
-  if (hasHeaders) {
-    tableHtml += '<thead><tr>' + headers.map(h => `<th>${h}</th>`).join('') + '</tr></thead>';
-  }
-  tableHtml += '<tbody>';
-  for (let i = startIdx; i < rows.length; i++) {
-    const cells = parseCells(rows[i]);
-    tableHtml += '<tr>' + cells.map(c => `<td>${c}</td>`).join('') + '</tr>';
-  }
-  tableHtml += '</tbody></table></div>';
-  return tableHtml;
-}
-
-function highlightMatch(text, query) {
-  if (!query) return escapeHTML(text);
-  const normalized = text.toLowerCase();
-  const needle = query.toLowerCase();
-  const index = normalized.indexOf(needle);
-  if (index === -1) return escapeHTML(text);
-  const before = escapeHTML(text.slice(0, index));
-  const match = escapeHTML(text.slice(index, index + needle.length));
-  const after = escapeHTML(text.slice(index + needle.length));
-  return `${before}<mark>${match}</mark>${after}`;
-}
-
-function scrollToBottom() {
-  const scrollContainer = chatBody || chatWindow;
-  if (!scrollContainer) return;
-  if (!isAutoScrollEnabled) return;
-  // Use requestAnimationFrame to ensure DOM has updated
-  requestAnimationFrame(() => {
-    scrollContainer.scrollTo({ top: scrollContainer.scrollHeight, behavior: 'smooth' });
-  });
-}
-
-function setupAutoScrollListener() {
-  const scrollContainer = chatBody || chatWindow;
-  if (!scrollContainer) return;
-  
-  let scrollTimeout;
-  scrollContainer.addEventListener('scroll', () => {
-    clearTimeout(scrollTimeout);
-    
-    // Check if user is scrolled near the bottom (within 100px)
-    const isNearBottom = scrollContainer.scrollHeight - (scrollContainer.scrollTop + scrollContainer.clientHeight) < 100;
-    isAutoScrollEnabled = isNearBottom;
-    
-    // Re-enable auto-scroll after 1 second of inactivity
-    scrollTimeout = setTimeout(() => {
-      isAutoScrollEnabled = true;
-    }, 1000);
-  });
-}
-
-function ensureConversationTracker() {
-  if (!chatWindow) return null;
-  // Create a collapsed rail + hidden panel if missing
-  let rail = document.getElementById('conversationTrackerRail');
-  if (!rail) {
-    rail = document.createElement('div');
-    rail.id = 'conversationTrackerRail';
-    rail.className = 'conversation-tracker-rail';
-
-    // Panel that expands on hover (holds chips)
-    const panel = document.createElement('div');
-    panel.id = 'conversationTrackerPanel';
-    panel.className = 'conversation-tracker-panel';
-    rail.appendChild(panel);
-
-    document.body.appendChild(rail);
-
-    // Compute scrollbar width and position tracker closer to scrollbar
-    const setTrackerPosition = () => {
-      // Compute browser scrollbar width (may be 0 on overlay scrollbars)
-      const scrollbarWidth = Math.max(0, window.innerWidth - document.documentElement.clientWidth);
-      // Place the rail directly to the left of the scrollbar with a small 4px gap
-      const gap = 4;
-      const offset = scrollbarWidth > 0 ? (scrollbarWidth + gap) : gap + 2;
-      rail.style.setProperty('--tracker-right', offset + 'px');
-
-      // Position the expanding panel immediately left of the rail, accounting for rail width
-      const panel = document.getElementById('conversationTrackerPanel');
-      if (panel) {
-        // measure rail width (falls back to 18)
-        const railWidth = rail.getBoundingClientRect().width || 18;
-        const panelRight = offset + railWidth + 6; // small breathing room
-        panel.style.right = `${panelRight}px`;
-      }
-    };
-    setTrackerPosition();
-    window.addEventListener('resize', setTrackerPosition);
-
-    // Keep panel open while hovering rail or panel
-    const panelEl = document.getElementById('conversationTrackerPanel');
-    let openTimeout = null;
-    rail.addEventListener('mouseenter', () => {
-      clearTimeout(openTimeout);
-      rail.classList.add('open');
-    });
-    rail.addEventListener('mouseleave', () => {
-      // delay closing to allow mouse to move into panel
-      openTimeout = setTimeout(() => rail.classList.remove('open'), 120);
-    });
-    if (panelEl) {
-      panelEl.addEventListener('mouseenter', () => {
-        clearTimeout(openTimeout);
-        rail.classList.add('open');
-      });
-      panelEl.addEventListener('mouseleave', () => {
-        openTimeout = setTimeout(() => rail.classList.remove('open'), 120);
-      });
-    }
-
-    // Create hover preview container appended to body
-    let preview = document.getElementById('trackerHoverPreview');
-    if (!preview) {
-      preview = document.createElement('div');
-      preview.id = 'trackerHoverPreview';
-      preview.className = 'tracker-hover-preview';
-      preview.hidden = true;
-      document.body.appendChild(preview);
-    }
-  }
-  return document.getElementById('conversationTrackerPanel');
-}
-
-function buildConversationTrackerEntries(messages) {
-  const entries = [];
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
-    if (message.role !== 'user') continue;
-    const assistantMatch = messages.slice(index + 1).find((candidate) => candidate.role === 'assistant' && !candidate.metadata?.isThinking && !candidate.metadata?.isError);
-    if (!assistantMatch) continue;
-    entries.push({
-      userMessage: message,
-      assistantMessage: assistantMatch,
-    });
-  }
-  return entries;
-}
-
-function renderConversationTracker(messages) {
-  const panel = ensureConversationTracker();
-  if (!panel) return;
-  const entries = buildConversationTrackerEntries(messages);
-  if (!entries.length) {
-    panel.innerHTML = '';
-    // parent rail stays, panel empty
-    return;
-  }
-
-  panel.innerHTML = '';
-  entries.forEach((entry, itemIndex) => {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'tracker-chip';
-    const preview = (entry.userMessage.content || '').replace(/\s+/g, ' ').trim();
-    chip.innerHTML = `
-      <span class="tracker-index">${itemIndex + 1}</span>
-      <span class="tracker-text">${escapeHTML(preview.length > 72 ? `${preview.slice(0, 72)}…` : preview)}</span>
-    `;
-    chip.addEventListener('click', () => scrollToMessage(entry.userMessage.message_id));
-
-    // Hover preview: show full user prompt in the floating preview box
-    chip.addEventListener('mouseenter', (ev) => {
-      const previewEl = document.getElementById('trackerHoverPreview');
-      if (!previewEl) return;
-      const fullUserPrompt = (entry.userMessage.content || '').replace(/\s+/g, ' ').trim();
-      previewEl.innerHTML = `<div class="preview-title">${escapeHTML(fullUserPrompt)}</div>`;
-      const rect = chip.getBoundingClientRect();
-      // Position preview to the left of the panel
-      previewEl.style.top = Math.max(12, rect.top - 8) + 'px';
-      previewEl.style.right = (window.innerWidth - rect.left + 24) + 'px';
-      previewEl.hidden = false;
-    });
-    chip.addEventListener('mouseleave', () => {
-      const previewEl = document.getElementById('trackerHoverPreview');
-      if (previewEl) previewEl.hidden = true;
-    });
-    panel.appendChild(chip);
-  });
-
-  // Adjust panel height dynamically: grow with number of entries up to 5, then enable vertical scroll
-  try {
-    const perChip = 52; // approximate chip height including gap
-    const visible = Math.min(entries.length, 5);
-    if (entries.length === 0) {
-      panel.style.height = 'auto';
-      panel.style.maxHeight = '200px';
-    } else if (entries.length <= 5) {
-      panel.style.height = `${visible * perChip + 12}px`;
-      panel.style.maxHeight = '';
-    } else {
-      panel.style.height = '';
-      panel.style.maxHeight = `${5 * perChip + 12}px`;
-    }
-    // ensure only vertical scrollbar
-    panel.style.overflowY = 'auto';
-    panel.style.overflowX = 'hidden';
-  } catch (err) {
-    // ignore
-  }
-}
-
-function scrollToMessage(messageId) {
-  if (!messageId || !chatWindow) return;
-  const target = chatWindow.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
-  if (!target) return;
-
-  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  target.classList.remove('tracker-highlight');
-  void target.offsetWidth;
-  target.classList.add('tracker-highlight');
-  requestAnimationFrame(() => {
-    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  });
-}
-
-function applySidebarWidth(width) {
-  if (!chatPanel) return;
-  const minWidth = 260;
-  const maxWidth = 420;
-  const clampedWidth = Math.min(maxWidth, Math.max(minWidth, width));
-  chatPanel.style.width = `${clampedWidth}px`;
-  chatPanel.style.flexBasis = `${clampedWidth}px`;
-  localStorage.setItem('cla-sidebar-width', `${clampedWidth}`);
-}
-
-function setupSidebarResizer() {
-  if (!chatPanel || !chatMain) return;
-  const handle = document.getElementById('chatResizeHandle');
-  if (!handle) return;
-
-  const savedWidth = Number(localStorage.getItem('cla-sidebar-width'));
-  if (savedWidth) {
-    applySidebarWidth(savedWidth);
-  }
-
-  handle.addEventListener('mousedown', (event) => {
-    event.preventDefault();
-    sidebarResizeActive = true;
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-    const startX = event.clientX;
-    const startWidth = chatPanel.getBoundingClientRect().width;
-
-    const onMove = (moveEvent) => {
-      if (!sidebarResizeActive) return;
-      const nextWidth = startWidth + (moveEvent.clientX - startX);
-      applySidebarWidth(nextWidth);
-    };
-
-    const onUp = () => {
-      sidebarResizeActive = false;
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      document.removeEventListener('mousemove', onMove);
-      document.removeEventListener('mouseup', onUp);
-    };
-
-    document.addEventListener('mousemove', onMove);
-    document.addEventListener('mouseup', onUp);
-  });
-}
-
-function truncateTitle(text) {
-  if (!text) return 'New chat';
-  const value = String(text).trim();
-  return value.length > 40 ? value.slice(0, 40) + '...' : value;
-}
-
-function ensureSessionMenuPortal() {
-  if (sessionMenuPortal) return sessionMenuPortal;
-  sessionMenuPortal = document.createElement('div');
-  sessionMenuPortal.id = 'sessionMenuPortal';
-  sessionMenuPortal.className = 'session-menu-portal';
-  document.body.appendChild(sessionMenuPortal);
-  return sessionMenuPortal;
-}
-
-function renderSessionMenuPortal() {
-  const portal = ensureSessionMenuPortal();
-  portal.innerHTML = '';
-  if (activeSessionMenuId === null) return;
-
-  const session = sessions.find(item => item.session_id === activeSessionMenuId);
-  if (!session) {
-    activeSessionMenuId = null;
-    return;
-  }
-
-  const trigger = document.querySelector(`.session-more-btn[data-session-id="${CSS.escape(activeSessionMenuId)}"]`);
-  if (!trigger) {
-    activeSessionMenuId = null;
-    return;
-  }
-
-  const rect = trigger.getBoundingClientRect();
-  const menu = document.createElement('div');
-  menu.className = 'session-menu';
-  const exportBtn = document.createElement('button');
-  exportBtn.type = 'button';
-  exportBtn.className = 'session-menu-item';
-  exportBtn.innerHTML = `
-    <svg class="menu-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-      <path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"></path>
-    </svg>
-    <span>Export chat</span>
-  `;
-  exportBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    exportSessionChat(session.session_id);
-    closeSessionMenu();
-  });
-  menu.appendChild(exportBtn);
-
-  const deleteBtn = document.createElement('button');
-  deleteBtn.type = 'button';
-  deleteBtn.className = 'session-menu-item';
-  deleteBtn.innerHTML = `
-    <svg class="menu-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-      <path fill="currentColor" d="M9 3h6a1 1 0 0 1 1 1v1h4a1 1 0 1 1 0 2h-1v11a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6H5a1 1 0 1 1 0-2h4V4a1 1 0 0 1 1-1Zm2 4h2v10h-2V7Zm-3 0h2v10H8V7Zm7 0h-2v10h2V7Z"></path>
-    </svg>
-    <span>Delete chat</span>
-  `;
-  deleteBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    openDeleteDialog(session.session_id);
-  });
-  menu.appendChild(deleteBtn);
-  portal.appendChild(menu);
-
-  requestAnimationFrame(() => {
-    const menuRect = menu.getBoundingClientRect();
-    let top = rect.bottom + 6;
-    let left = rect.right - menuRect.width;
-    if (top + menuRect.height > window.innerHeight - 8) {
-      top = rect.top - menuRect.height - 6;
-    }
-    if (top < 8) { top = 8; }
-    left = Math.min(window.innerWidth - menuRect.width - 8, Math.max(8, left));
-    menu.style.top = `${top}px`;
-    menu.style.left = `${left}px`;
-  });
-}
-
-function renderSessions() {
-  if (!chatList) return;
-  const visibleSessions = sessionSearchQuery ? filteredSessionIds : sessions.map(session => session.session_id);
-  chatList.innerHTML = '';
-  visibleSessions.forEach(sessionId => {
-    const session = sessions.find(item => item.session_id === sessionId);
-    if (!session) return;
-    const row = document.createElement('div');
-    row.className = 'session-item-row';
-    const item = document.createElement('button');
-    item.type = 'button';
-    item.className = 'chat-item' + (session.session_id === currentSessionId ? ' active' : '');
-    const titleText = truncateTitle(session.title || 'New chat');
-    item.setAttribute('title', session.title || 'New chat');
-    item.innerHTML = highlightMatch(titleText, sessionSearchQuery);
-    item.addEventListener('click', () => selectSession(session.session_id));
-    const moreBtn = document.createElement('button');
-    moreBtn.type = 'button';
-    moreBtn.className = 'session-more-btn';
-    moreBtn.dataset.sessionId = session.session_id;
-    moreBtn.innerHTML = '<img src="../assets/Images/more.png" alt="More options" class="session-more-icon">';
-    moreBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      toggleSessionMenu(session.session_id);
-    });
-    row.appendChild(item);
-    row.appendChild(moreBtn);
-    chatList.appendChild(row);
-  });
-  renderSessionMenuPortal();
-}
-
-function updateWelcomeCard() {
-  if (!welcomeCard) return;
-
-  const welcomeTitleEl = welcomeCard.querySelector('.welcome-title');
-  const welcomeSubtitleEl = welcomeCard.querySelector('.welcome-subtitle');
-
-  if (welcomeTitleEl) welcomeTitleEl.textContent = 'Ask Legal AI';
-  if (welcomeSubtitleEl) welcomeSubtitleEl.textContent = 'Your corporate legal assistant. Ask about company law, case law, circulars, articles and more.';
-
-  const session = getCurrentSession();
-  const messages = session ? getMessagesForSession(session.session_id) : [];
-  const chatShell = document.querySelector('.chat-window-shell');
-
-  const showWelcome = messages.length === 0;
-  welcomeCard.style.display = showWelcome ? 'block' : 'none';
-
-  if (chatShell) {
-    chatShell.style.display = showWelcome ? 'none' : '';
-  }
-}
-
-const CLAIM_STOP_WORDS = new Set('the a an and or of to for in on at by with from as is are was were be been this that these those it its which who what when where how not no but if then than so such can may must shall will would should could has have had do does did under over into upon within without also any all each every other only same'.split(' '));
-
-function claimTokens(text) {
-  return new Set(String(text || '').toLowerCase().replace(/[^a-z0-9()\-\s]/g, ' ').split(/\s+/)
-    .map(t => t.replace(/^[()\-]+|[()\-]+$/g, ''))
-    .filter(t => t && (/\d/.test(t) || (t.length > 3 && !CLAIM_STOP_WORDS.has(t)))));
-}
-
-// Of a source's cited passages, the one closest to the sentence the reader clicked from.
-function bestPassageFor(source, claim) {
-  const passages = Array.isArray(source.passages) && source.passages.length
-    ? source.passages
-    : [{ embedding_id: source.embedding_id || null, excerpt: source.excerpt || source.chunk_text || source.content || source.text || '' }];
-  if (!claim || passages.length === 1) return passages[0];
-  const wanted = claimTokens(claim);
-  let best = passages[0];
-  let bestScore = -1;
-  passages.forEach(passage => {
-    const score = claimOverlap(wanted, passage.text || passage.excerpt);
-    if (score > bestScore) {
-      best = passage;
-      bestScore = score;
-    }
-  });
-  return best;
-}
-
-function claimOverlap(wantedTokens, text) {
-  const have = claimTokens(text);
-  let score = 0;
-  wantedTokens.forEach(token => { if (have.has(token)) score += /\d/.test(token) ? 2 : 1; });
-  return score;
-}
-
-// The part of a cited passage that supports the sentence the reader clicked from: the
-// best-matching sentence and the one after it. Falls back to the start of the passage.
-function focusedExcerpt(passage, claim, maxLength = 340) {
-  const fallback = passage.excerpt || '';
-  const text = passage.text || '';
-  if (!claim || !text) return fallback;
-  const wanted = claimTokens(claim);
-  if (wanted.size < 3) return fallback;
-  const sentences = text.split(/(?<=[.;?!])\s+(?=[A-Z(“"\d])/).filter(s => s.trim().length > 0);
-  let bestIndex = -1;
-  let bestScore = 0;
-  sentences.forEach((sentence, i) => {
-    const score = claimOverlap(wanted, sentence);
-    if (score > bestScore) {
-      bestIndex = i;
-      bestScore = score;
-    }
-  });
-  if (bestIndex <= 0 || bestScore < 3) return fallback;
-  let snippet = sentences[bestIndex];
-  if (snippet.length < maxLength * 0.6 && sentences[bestIndex + 1]) snippet += ` ${sentences[bestIndex + 1]}`;
-  snippet = snippet.length > maxLength ? `${snippet.slice(0, maxLength).trim()}…` : snippet;
-  return `…${snippet}`;
-}
-
-// The sentence a citation marker closes: what the reader wants to see supported.
-function claimTextBefore(markerEl) {
-  const group = markerEl.closest('.cite-ref-group') || markerEl;
-  const BLOCK_TAGS = /^(BR|P|UL|OL|LI|H1|H2|H3|H4|H5|H6|DIV|TABLE|BLOCKQUOTE)$/;
-  let text = '';
-  let node = group.previousSibling;
-  while (node && text.length < 600) {
-    if (node.nodeType === Node.ELEMENT_NODE) {
-      if (BLOCK_TAGS.test(node.tagName)) break;
-      if (node.classList && node.classList.contains('cite-ref-group')) {
-        if (text.trim()) break;
-      } else {
-        text = node.textContent + text;
-      }
-    } else if (node.nodeType === Node.TEXT_NODE) {
-      text = node.textContent + text;
-    }
-    node = node.previousSibling;
-  }
-  text = text.replace(/\s+/g, ' ').trim();
-  const sentences = text.split(/(?<=[.?!])\s+(?=[A-Z(])/);
-  return (sentences[sentences.length - 1] || text).slice(-320).trim();
-}
-
-// Link to the page that shows a source in full with the cited passage highlighted.
-function getSourceViewerUrl(s, claim = '') {
-  if (!s || typeof s !== 'object') return null;
-  const params = new URLSearchParams();
-  const theme = document.documentElement.getAttribute('data-theme') || 'light';
-  const passages = Array.isArray(s.passages) ? s.passages : [];
-  const passageIds = passages.map(p => p.embedding_id).filter(Boolean);
-  const excerptText = (bestPassageFor(s, claim).excerpt || '').slice(0, 600);
-
-  if (isBookSource(s)) {
-    const fileName = s.file_name || s.filename || s.file || '';
-    const recordId = passageIds[0] || s.embedding_id || s.record_id || '';
-    if (!recordId && !fileName) return null;
-    params.set('sourceTable', 'CLA Books');
-    if (recordId) params.set('recordId', recordId);
-    if (fileName && fileName !== 'Unknown') params.set('file', fileName);
-    params.set('page', s.page_number || s.page_no || s.parent_id || 1);
-  } else {
-    if (!s.source_table || s.record_id === undefined || s.record_id === null) return null;
-    params.set('sourceTable', s.source_table);
-    params.set('recordId', s.record_id);
-  }
-
-  if (passageIds.length) params.set('ids', passageIds.join(','));
-  if (excerptText) params.set('highlight', excerptText);
-  if (claim) params.set('claim', claim.slice(0, 320));
-  if (s.title) params.set('title', String(s.title).slice(0, 200));
-  params.set('theme', theme);
-  return `${getApiBaseUrl()}/api/citation?${params.toString()}`;
-}
-
-function openSourceViewer(s, claim = '') {
-  const url = getSourceViewerUrl(s, claim);
-  if (url) {
-    window.open(url, '_blank');
-    return true;
-  }
-  return false;
-}
-
-// One line of context under a source's name: where in the source, which court, what date.
-function sourceDetailLine(s) {
-  const parts = [];
-  if (isBookSource(s) && (s.page_number || s.page_no)) parts.push(`Page ${s.page_number || s.page_no}`);
-  if (s.sections && !/^(general|\d+)$/i.test(String(s.sections).trim())) parts.push(String(s.sections));
-  if (s.court) parts.push(String(s.court).replace(/[()]/g, ''));
-  if (s.doc_date && !/legis/i.test(s.source_table || '') && !isBookSource(s)) {
-    const date = new Date(s.doc_date);
-    if (!Number.isNaN(date.getTime())) parts.push(date.toLocaleDateString('en-GB', { year: 'numeric', month: 'short', day: 'numeric' }));
-  }
-  return parts.join(' · ');
-}
-
-let activeInlineSourcePopover = null;
-
-function closeInlineSourceModal() {
-  if (activeInlineSourcePopover) {
-    activeInlineSourcePopover.remove();
-    activeInlineSourcePopover = null;
-    document.removeEventListener('click', handleOutsidePopoverClick);
-    document.removeEventListener('keydown', handlePopoverKeydown);
-    window.removeEventListener('resize', updatePopoverPosition);
-    window.removeEventListener('scroll', handleChatWindowScroll, true);
-  }
-}
-
-function handleOutsidePopoverClick(e) {
-  if (!activeInlineSourcePopover) return;
-  if (!activeInlineSourcePopover.contains(e.target) && !e.target.closest('.cite-ref')) {
-    closeInlineSourceModal();
-  }
-}
-
-function handlePopoverKeydown(e) {
-  if (e.key === 'Escape') {
-    closeInlineSourceModal();
-  }
-}
-
-function handleChatWindowScroll(e) {
-  if (activeInlineSourcePopover && !(e && activeInlineSourcePopover.contains(e.target))) {
-    closeInlineSourceModal();
-  }
-}
-
-function updatePopoverPosition() {
-  if (!activeInlineSourcePopover || !activeInlineSourcePopover._anchorEl) return;
-  const anchorEl = activeInlineSourcePopover._anchorEl;
-  const popover = activeInlineSourcePopover;
-
-  const rect = anchorEl.getBoundingClientRect();
-  const popoverWidth = Math.min(460, window.innerWidth - 32);
-  popover.style.width = `${popoverWidth}px`;
-
-  // Center horizontally over anchor button
-  let left = rect.left + (rect.width / 2) - (popoverWidth / 2);
-  const margin = 16;
-  if (left < margin) left = margin;
-  if (left + popoverWidth > window.innerWidth - margin) {
-    left = window.innerWidth - margin - popoverWidth;
-  }
-
-  const popoverHeight = popover.offsetHeight || 220;
-  // Position above the anchor button
-  let top = rect.top - popoverHeight - 12;
-  let isAbove = true;
-
-  if (top < margin) {
-    // If not enough room above viewport, flip to below
-    top = rect.bottom + 12;
-    isAbove = false;
-  }
-
-  popover.style.left = `${Math.round(left)}px`;
-  popover.style.top = `${Math.round(top)}px`;
-
-  const arrow = popover.querySelector('.popover-arrow');
-  if (arrow) {
-    const arrowLeft = Math.max(20, Math.min(popoverWidth - 28, rect.left + (rect.width / 2) - left));
-    arrow.style.left = `${Math.round(arrowLeft)}px`;
-    arrow.className = `popover-arrow ${isAbove ? 'arrow-down' : 'arrow-up'}`;
-  }
-}
-
-// Small card shown when a citation marker is clicked: the source's number and name, the
-// passage relied on, and a button that opens the source at that passage.
-function openInlineSourceModal(anchorEl, source, claim) {
-  if (activeInlineSourcePopover && activeInlineSourcePopover._anchorEl === anchorEl) {
-    closeInlineSourceModal();
-    return;
-  }
-  closeInlineSourceModal();
-  if (!source) return;
-
-  const passage = bestPassageFor(source, claim);
-  const preview = focusedExcerpt(passage, claim);
-  const detail = sourceDetailLine(source);
-  const sourceUrl = getSourceViewerUrl(source, claim);
-
-  const popover = document.createElement('div');
-  popover.id = 'inlineSourceModalPopover';
-  popover.className = 'inline-source-popover';
-  popover._anchorEl = anchorEl;
-  popover.innerHTML = `
-    <div class="popover-arrow"></div>
-    <div class="popover-header">
-      <div class="popover-header-title">
-        <span class="source-number">${escapeHTML(source.number)}</span>
-        <span class="source-type-chip">${escapeHTML(sourceTypeLabel(source))}</span>
-      </div>
-      <button type="button" class="popover-close-btn" aria-label="Close">&times;</button>
-    </div>
-    <div class="popover-body">
-      <div class="popover-item-title">${escapeHTML(source.title || `Source ${source.number}`)}</div>
-      ${detail ? `<div class="source-detail-line">${escapeHTML(detail)}</div>` : ''}
-      ${preview ? `<div class="popover-item-excerpt">“${escapeHTML(preview)}”</div>` : ''}
-      ${sourceUrl ? `<a href="${escapeHTML(sourceUrl)}" target="_blank" rel="noopener" class="popover-open-btn source-open-btn">Open source at this passage</a>` : ''}
-    </div>
-  `;
-
-  document.body.appendChild(popover);
-  activeInlineSourcePopover = popover;
-  updatePopoverPosition();
-
-  const closeBtn = popover.querySelector('.popover-close-btn');
-  if (closeBtn) {
-    closeBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      closeInlineSourceModal();
-    });
-  }
-
-  setTimeout(() => {
-    document.addEventListener('click', handleOutsidePopoverClick);
-    document.addEventListener('keydown', handlePopoverKeydown);
-    window.addEventListener('resize', updatePopoverPosition);
-    window.addEventListener('scroll', handleChatWindowScroll, true);
-  }, 10);
-}
-
-function openUserFeedbackModal(message) {
-  let modalOverlay = document.getElementById('userFeedbackModalOverlay');
-  if (!modalOverlay) {
-    modalOverlay = document.createElement('div');
-    modalOverlay.id = 'userFeedbackModalOverlay';
-    modalOverlay.className = 'dialog-overlay feedback-modal-overlay';
-    document.body.appendChild(modalOverlay);
-  }
-
-  // Find user question corresponding to this assistant message
-  const session = getCurrentSession();
-  const messages = session ? getMessagesForSession(session.session_id) : [];
-  const msgIdx = messages.findIndex(m => m.message_id === message.message_id);
-  let userQuestion = 'No question available';
-  if (msgIdx > 0 && messages[msgIdx - 1].role === 'user') {
-    userQuestion = messages[msgIdx - 1].content || '';
-  }
-
-  const chunks = message.metadata && Array.isArray(message.metadata.sources) ? message.metadata.sources : [];
-
-  modalOverlay.innerHTML = `
-    <div class="dialog-card feedback-modal-card" style="width: min(560px, 94vw); max-height: 90vh; overflow-y: auto;">
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px;">
-        <h3 class="dialog-title" style="margin: 0; font-size: 1.1rem; display: flex; align-items: center; gap: 8px;">
-          <span>💬</span> Submit Response Feedback
-        </h3>
-        <button type="button" class="action-btn" id="closeFeedbackModalBtn" style="font-size: 1.2rem; cursor: pointer;">&times;</button>
-      </div>
-
-      <div style="margin-bottom: 12px;">
-        <label style="font-size: 0.78rem; font-weight: 700; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 4px;">User Question:</label>
-        <div style="padding: 10px 12px; border-radius: 8px; background: var(--surface-soft); border: 1px solid var(--border); font-size: 0.88rem; font-weight: 600; color: var(--text); max-height: 80px; overflow-y: auto;">
-          ${escapeHTML(userQuestion)}
-        </div>
-      </div>
-
-      <div style="margin-bottom: 12px;">
-        <label style="font-size: 0.78rem; font-weight: 700; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 4px;">Response Preview:</label>
-        <div style="padding: 10px 12px; border-radius: 8px; background: var(--surface-soft); border: 1px solid var(--border); font-size: 0.84rem; color: var(--muted); max-height: 100px; overflow-y: auto;">
-          ${escapeHTML((message.content || '').slice(0, 300))}${message.content && message.content.length > 300 ? '...' : ''}
-        </div>
-      </div>
-
-      <div style="margin-bottom: 14px;">
-        <label style="font-size: 0.78rem; font-weight: 700; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 4px;">Cited Sources (${chunks.length}):</label>
-        <div style="font-size: 0.8rem; color: var(--muted);">
-          ${chunks.length > 0 ? chunks.map((c, i) => `<span style="display: inline-block; padding: 2px 8px; border-radius: 4px; background: var(--surface-soft); border: 1px solid var(--border); margin: 2px 4px 2px 0;">[Source ${i+1}] ${escapeHTML(c.title || c.law_title || c.source_table || 'Document')}</span>`).join('') : 'No cited chunks.'}
-        </div>
-      </div>
-
-      <div style="margin-bottom: 16px;">
-        <label for="feedbackTextInput" style="font-size: 0.78rem; font-weight: 700; text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 4px;">Your Feedback / Notes:</label>
-        <textarea id="feedbackTextInput" placeholder="Type your detailed feedback, corrections, or audit comments here..." style="width: 100%; min-height: 100px; padding: 10px; border-radius: 8px; border: 1px solid var(--chat-input-border); background: var(--chat-input-bg); color: var(--text); outline: none; font-size: 0.9rem; resize: vertical;"></textarea>
-      </div>
-
-      <div id="feedbackModalNotice" style="margin-bottom: 10px; font-size: 0.85rem; display: none;"></div>
-
-      <div style="display: flex; justify-content: flex-end; gap: 10px;">
-        <button type="button" class="dialog-btn secondary" id="cancelFeedbackBtn">Cancel</button>
-        <button type="button" class="dialog-btn primary-action" id="submitFeedbackBtn" style="background: var(--primary); color: #fff; border: none; border-radius: 8px; padding: 8px 16px; font-weight: 600; cursor: pointer;">Submit Feedback</button>
-      </div>
-    </div>
-  `;
-
-  modalOverlay.removeAttribute('hidden');
-  modalOverlay.style.display = 'flex';
-
-  const closeBtn = modalOverlay.querySelector('#closeFeedbackModalBtn');
-  const cancelBtn = modalOverlay.querySelector('#cancelFeedbackBtn');
-  const submitBtn = modalOverlay.querySelector('#submitFeedbackBtn');
-  const noticeEl = modalOverlay.querySelector('#feedbackModalNotice');
-  const textInput = modalOverlay.querySelector('#feedbackTextInput');
-
-  const hideModal = () => {
-    modalOverlay.style.display = 'none';
-    modalOverlay.setAttribute('hidden', 'true');
-  };
-
-  if (closeBtn) closeBtn.onclick = hideModal;
-  if (cancelBtn) cancelBtn.onclick = hideModal;
-
-  if (submitBtn) {
-    submitBtn.onclick = async () => {
-      const text = textInput ? textInput.value.trim() : '';
-      if (!text) {
-        noticeEl.style.display = 'block';
-        noticeEl.style.color = '#dc2626';
-        noticeEl.textContent = 'Please enter your feedback before submitting.';
-        return;
-      }
-
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Submitting...';
-
+  let searchTimer = null;
+  el.search.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    const q = el.search.value.trim();
+    state.searchQuery = q;
+    if (!q) { state.searchResults = null; renderSidebar(); return; }
+    searchTimer = setTimeout(async () => {
       try {
-        const response = await fetch(`${getApiBaseUrl()}/api/feedback`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            question: userQuestion,
-            answer: message.content || '',
-            chunks: chunks,
-            feedback: text,
-            sessionId: message.session_id || currentSessionId
-          })
-        });
+        const data = await api(`/api/chat/sessions/search?q=${encodeURIComponent(q)}`);
+        if (state.searchQuery === q) { state.searchResults = data.sessions || []; renderSidebar(); }
+      } catch (_) { /* keep the list */ }
+    }, 220);
+  });
 
-        const data = await response.json();
-        if (data.success) {
-          noticeEl.style.display = 'block';
-          noticeEl.style.color = '#059669';
-          noticeEl.textContent = 'Thank you! Your feedback has been saved successfully.';
-          setTimeout(() => {
-            hideModal();
-          }, 1400);
-        } else {
-          throw new Error(data.error || 'Failed to save feedback');
-        }
-      } catch (err) {
-        noticeEl.style.display = 'block';
-        noticeEl.style.color = '#dc2626';
-        noticeEl.textContent = err.message || 'Error submitting feedback. Please try again.';
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Submit Feedback';
-      }
-    };
-  }
-
-  modalOverlay.onclick = (e) => {
-    if (e.target === modalOverlay) hideModal();
-  };
-}
-
-const SOURCES_SHOWN_COLLAPSED = 5;
-
-// Numbered source list under an answer: only the sources the answer cites, most relevant
-// first. Source n here is the [n] marker in the text.
-function renderSourceCitations(container, message) {
-  const existing = container.querySelector('.citations-container');
-  if (existing) existing.remove();
-
-  const { sources } = getDisplayData(message);
-  if (!sources.length) return;
-
-  const panel = document.createElement('div');
-  panel.className = 'citations-container sources-panel';
-  panel.innerHTML = `
-    <div class="sources-panel-header">
-      <span class="citations-header-title">Sources (${sources.length})</span>
-      <span class="sources-panel-hint">Ranked by relevance</span>
-    </div>
-    <ol class="sources-list"></ol>
-  `;
-  const list = panel.querySelector('.sources-list');
-
-  sources.forEach((s, idx) => {
-    const number = s.number || idx + 1;
-    const excerpt = s.excerpt || '';
-    const preview = excerpt.length > 190 ? `${excerpt.slice(0, 190).trim()}…` : excerpt;
-    const detail = sourceDetailLine(s);
-    const url = getSourceViewerUrl(s);
-
-    const item = document.createElement('li');
-    item.className = 'source-row';
-    item.id = `source-row-${message.message_id}-${number}`;
-    item.dataset.sourceNumber = String(number);
-    if (idx >= SOURCES_SHOWN_COLLAPSED) item.classList.add('source-row-extra');
-    item.innerHTML = `
-      <span class="source-number">${escapeHTML(number)}</span>
-      <div class="source-row-main">
-        <div class="source-row-title">${escapeHTML(s.title || `Source ${number}`)}</div>
-        <div class="source-row-meta">
-          <span class="source-type-chip">${escapeHTML(sourceTypeLabel(s))}</span>
-          ${detail ? `<span class="source-detail-line">${escapeHTML(detail)}</span>` : ''}
-        </div>
-        ${preview ? `<div class="source-row-excerpt">${escapeHTML(preview)}</div>` : ''}
-      </div>
-      ${url ? `<a class="source-open-btn" href="${escapeHTML(url)}" target="_blank" rel="noopener" title="Open this source with the cited passage highlighted">Open</a>` : ''}
-    `;
-    if (url) {
-      item.addEventListener('click', (e) => {
-        if (e.target.closest('a')) return;
-        window.open(url, '_blank');
-      });
+  el.sidebar.addEventListener('click', (event) => {
+    const t = event.target.closest('button');
+    if (!t) return;
+    if (t.dataset.open) { openChat(t.dataset.open); if (isMobile()) toggleSidebar(false); return; }
+    if (t.dataset.chatMenu) { event.stopPropagation(); chatMenu(t.dataset.chatMenu, t); return; }
+    if (t.dataset.projectMenu) { event.stopPropagation(); projectMenu(t.dataset.projectMenu, t); return; }
+    if (t.dataset.toggleProject) {
+      const id = t.dataset.toggleProject;
+      if (state.expandedProjects.has(id)) state.expandedProjects.delete(id); else state.expandedProjects.add(id);
+      localStorage.setItem('cla-open-projects', JSON.stringify([...state.expandedProjects]));
+      renderSidebar();
+      return;
     }
-    list.appendChild(item);
+    if (t.dataset.projectNew) { newChat(t.dataset.projectNew); if (isMobile()) toggleSidebar(false); }
   });
 
-  if (sources.length > SOURCES_SHOWN_COLLAPSED) {
-    panel.classList.add('is-collapsed');
-    const toggle = document.createElement('button');
-    toggle.type = 'button';
-    toggle.className = 'sources-toggle-btn';
-    const setLabel = () => {
-      toggle.textContent = panel.classList.contains('is-collapsed')
-        ? `Show all ${sources.length} sources`
-        : 'Show fewer sources';
-    };
-    setLabel();
-    toggle.addEventListener('click', () => {
-      panel.classList.toggle('is-collapsed');
-      setLabel();
-    });
-    panel.appendChild(toggle);
-  }
-
-  // The source list sits directly under the answer text, above follow-ups and actions.
-  const textContent = container.querySelector('.assistant-text-content');
-  if (textContent && textContent.nextSibling) {
-    container.insertBefore(panel, textContent.nextSibling);
-  } else {
-    container.appendChild(panel);
-  }
-
-  // Chats saved before the fix can carry a wrong Act name; correct it once it is known.
-  correctLegacyLegislationTitles(message).then(changed => {
-    if (changed && container.isConnected) renderSourceCitations(container, message);
+  el.chatList.addEventListener('keydown', onRenameKey);
+  el.projectList.addEventListener('keydown', onRenameKey);
+  document.addEventListener('focusout', (event) => {
+    if (event.target && event.target.dataset && event.target.dataset.rename) commitRename(event.target);
   });
-}
-
-
-function renderMessageActions(container, message) {
-  if (container.querySelector('.message-actions')) {
-    return;
+  function onRenameKey(event) {
+    if (!event.target.dataset.rename) return;
+    if (event.key === 'Enter') { event.preventDefault(); commitRename(event.target); }
+    if (event.key === 'Escape') { state.renameId = null; renderSidebar(); }
+  }
+  async function commitRename(input) {
+    const id = input.dataset.rename;
+    if (state.renameId !== id) return;
+    state.renameId = null;
+    const title = input.value.trim();
+    const session = state.sessions.find((s) => s.session_id === id);
+    if (!title || !session || title === session.title) { renderSidebar(); return; }
+    session.title = title;
+    renderSidebar();
+    if (state.current && state.current.session_id === id) { state.current.title = title; renderChatTitle(); }
+    try { await api(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: { title } }); }
+    catch (error) { toast('Could not rename the chat.'); loadWorkspace(); }
   }
 
-  const actionsRow = document.createElement('div');
-  actionsRow.className = 'message-actions';
-
-  const copyBtn = document.createElement('button');
-  copyBtn.type = 'button';
-  copyBtn.className = 'action-btn';
-  copyBtn.setAttribute('data-tooltip', 'Copy text');
-  copyBtn.innerHTML = `
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-    </svg>
-  `;
-  copyBtn.addEventListener('click', () => {
-    navigator.clipboard.writeText(getDisplayData(message).content || '').then(() => {
-      copyBtn.setAttribute('data-tooltip', 'Copied!');
-      copyBtn.classList.add('active');
-      setTimeout(() => {
-        copyBtn.setAttribute('data-tooltip', 'Copy text');
-        copyBtn.classList.remove('active');
-      }, 2000);
-    });
-  });
-
-  const thumbsUpBtn = document.createElement('button');
-  thumbsUpBtn.type = 'button';
-  thumbsUpBtn.className = 'action-btn';
-  if (message.feedback === 'up') {
-    thumbsUpBtn.classList.add('active');
-  }
-  thumbsUpBtn.setAttribute('data-tooltip', 'Helpful');
-  thumbsUpBtn.innerHTML = `
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"></path>
-    </svg>
-  `;
-
-  const thumbsDownBtn = document.createElement('button');
-  thumbsDownBtn.type = 'button';
-  thumbsDownBtn.className = 'action-btn thumbs-down';
-  if (message.feedback === 'down') {
-    thumbsDownBtn.classList.add('active');
-  }
-  thumbsDownBtn.setAttribute('data-tooltip', 'Not helpful');
-  thumbsDownBtn.innerHTML = `
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"></path>
-    </svg>
-  `;
-
-  const updateFeedbackUI = (nextFeedback) => {
-    const isUp = nextFeedback === 'up';
-    const isDown = nextFeedback === 'down';
-    thumbsUpBtn.classList.toggle('active', isUp);
-    thumbsDownBtn.classList.toggle('active', isDown);
-    message.feedback = nextFeedback;
-  };
-
-  thumbsUpBtn.addEventListener('click', async () => {
-    const previousFeedback = message.feedback;
-    const nextFeedback = thumbsUpBtn.classList.contains('active') ? null : 'up';
-    updateFeedbackUI(nextFeedback);
-
+  el.newProject.addEventListener('click', async () => {
+    const name = await promptDialog({ title: 'New project', text: 'Projects keep related chats together.', placeholder: 'Project name', ok: 'Create project' });
+    if (!name) return;
     try {
-      await sendFeedback(message.session_id, message.message_id, nextFeedback);
-    } catch (error) {
-      updateFeedbackUI(previousFeedback || null);
-      if (window.alert) {
-        window.alert('Unable to save your feedback right now.');
-      }
+      const { project } = await api('/api/projects', { method: 'POST', body: { name } });
+      state.expandedProjects.add(project.project_id);
+      localStorage.setItem('cla-open-projects', JSON.stringify([...state.expandedProjects]));
+      await loadWorkspace();
+      toast(`Project “${project.name}” created`);
+    } catch (error) { toast(error.message); }
+  });
+
+  // ---- Menus ------------------------------------------------------------
+
+  function openMenu(anchor, items, row) {
+    closeMenu();
+    el.menu.innerHTML = items.map((item, i) => {
+      if (item === '-') return '<div class="menu-sep"></div>';
+      if (item.label && !item.action) return `<div class="menu-label">${escapeHtml(item.label)}</div>`;
+      return `<button type="button" class="menu-item${item.danger ? ' danger' : ''}" role="menuitem" data-i="${i}">${item.icon || ''}<span>${escapeHtml(item.text)}</span>${item.checked ? `<span class="check">${ICONS.check}</span>` : ''}</button>`;
+    }).join('');
+    el.menu.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const mw = el.menu.offsetWidth;
+    const mh = el.menu.offsetHeight;
+    let left = Math.min(rect.left, window.innerWidth - mw - 8);
+    let top = rect.bottom + 4;
+    if (top + mh > window.innerHeight - 8) top = Math.max(8, rect.top - mh - 4);
+    el.menu.style.left = `${Math.max(8, left)}px`;
+    el.menu.style.top = `${top}px`;
+    if (row) row.classList.add('menu-open');
+    el.menu._row = row;
+    el.menu._items = items;
+    const first = el.menu.querySelector('.menu-item');
+    if (first) first.focus();
+  }
+  function closeMenu() {
+    if (el.menu.hidden) return;
+    el.menu.hidden = true;
+    if (el.menu._row) el.menu._row.classList.remove('menu-open');
+    el.menu._row = null;
+  }
+  el.menu.addEventListener('click', (event) => {
+    const btn = event.target.closest('.menu-item');
+    if (!btn) return;
+    const item = el.menu._items[Number(btn.dataset.i)];
+    closeMenu();
+    if (item && item.action) item.action();
+  });
+  document.addEventListener('click', (event) => {
+    if (!el.menu.hidden && !el.menu.contains(event.target)) closeMenu();
+  });
+  window.addEventListener('resize', closeMenu);
+  el.conversation.addEventListener('scroll', closeMenu, { passive: true });
+
+  function moveItems(session) {
+    const items = [{ label: 'Move to project' }];
+    for (const project of state.projects) {
+      items.push({ text: project.name, icon: ICONS.folder, checked: session.project_id === project.project_id, action: () => moveChat(session.session_id, project.project_id) });
     }
-  });
-
-  thumbsDownBtn.addEventListener('click', async () => {
-    const previousFeedback = message.feedback;
-    const nextFeedback = thumbsDownBtn.classList.contains('active') ? null : 'down';
-    updateFeedbackUI(nextFeedback);
-
-    try {
-      await sendFeedback(message.session_id, message.message_id, nextFeedback);
-    } catch (error) {
-      updateFeedbackUI(previousFeedback || null);
-      if (window.alert) {
-        window.alert('Unable to save your feedback right now.');
-      }
-    }
-  });
-
-  const feedbackBtn = document.createElement('button');
-  feedbackBtn.type = 'button';
-  feedbackBtn.className = 'action-btn feedback-btn';
-  feedbackBtn.setAttribute('data-tooltip', 'Submit feedback');
-  feedbackBtn.innerHTML = `
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-    </svg>
-  `;
-  feedbackBtn.addEventListener('click', () => {
-    openUserFeedbackModal(message);
-  });
-
-  actionsRow.appendChild(copyBtn);
-  actionsRow.appendChild(thumbsUpBtn);
-  actionsRow.appendChild(thumbsDownBtn);
-  actionsRow.appendChild(feedbackBtn);
-
-  container.appendChild(actionsRow);
-
-  // Citation markers in the answer text: open a card for that numbered source.
-  container.querySelectorAll('.cite-ref').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const number = parseInt(btn.getAttribute('data-source-number'), 10);
-      const { sources } = getDisplayData(message);
-      const source = sources.find((s, idx) => (s.number || idx + 1) === number);
-      if (source) {
-        openInlineSourceModal(btn, source, claimTextBefore(btn));
-      }
-    });
-  });
-}
-
-function renderMessages() {
-  if (!chatWindow) return;
-  clearTypingIntervals();
-
-  const session = getCurrentSession();
-  const messages = session ? getMessagesForSession(session.session_id) : [];
-  chatWindow.innerHTML = '';
-  renderConversationTracker(messages);
-
-  messages.forEach(message => {
-    const wrapper = document.createElement('div');
-    wrapper.className = `message-bubble-wrapper ${message.role === 'user' ? 'user' : 'assistant'}`;
-    wrapper.dataset.messageId = message.message_id;
-    wrapper.dataset.messageRole = message.role;
-
-    const div = document.createElement('div');
-    div.className = message.role === 'user' ? 'user-msg' : 'assistant-msg';
-    wrapper.appendChild(div);
-
-    if (message.role === 'assistant') {
-      const contentDiv = document.createElement('div');
-      contentDiv.className = 'assistant-text-content';
-      div.appendChild(contentDiv);
-
-      if (message.metadata?.isThinking) {
-        const statusBubble = document.createElement('div');
-        statusBubble.className = 'assistant-processing';
-
-        const text = document.createElement('span');
-        text.className = 'processing-text';
-        text.textContent = cleanLoadingText(message.content || 'Preparing a clear response');
-
-        const dots = document.createElement('span');
-        dots.className = 'processing-dots';
-        dots.innerHTML = '<span></span><span></span><span></span>';
-
-        statusBubble.appendChild(text); // LIVE TEXT FIRST
-        statusBubble.appendChild(dots); // MOVING DOTS AFTER LIVE TEXT
-        contentDiv.appendChild(statusBubble);
-      } else if (messagesToAnimate.has(message.message_id)) {
-        messagesToAnimate.delete(message.message_id); // prevent re-animation
-        contentDiv.classList.add('streaming-cursor');
-
-        // Text and sources as displayed: citation markers numbered to match the source list.
-        const display = getDisplayData(message);
-        const rawText = sanitizeCitations(display.content, display.sources.length);
-        let currentLen = 0;
-        const typingSpeed = 15; // ms per char
-
-        const interval = setInterval(() => {
-          currentLen += 3; // type 3 chars at a time for responsive speed
-          if (currentLen >= rawText.length) {
-            contentDiv.innerHTML = formatMarkdown(rawText);
-            contentDiv.classList.remove('streaming-cursor');
-            clearInterval(interval);
-
-            // Render in order: Citations, Follow-up Questions, Message Actions
-            renderSourceCitations(div, message);
-            renderSuggestedFollowUps(div, message);
-            renderMessageActions(div, message);
-            scrollToBottom();
-          } else {
-            contentDiv.innerHTML = formatMarkdown(rawText.slice(0, currentLen));
-            scrollToBottom();
-          }
-        }, typingSpeed);
-
-        activeTypingIntervals.push(interval);
-      } else {
-        // Display immediately
-        const display = getDisplayData(message);
-        contentDiv.innerHTML = formatMarkdown(sanitizeCitations(display.content, display.sources.length));
-        // Render in order: Citations, Follow-up Questions, Message Actions
-        renderSourceCitations(div, message);
-        renderSuggestedFollowUps(div, message);
-        renderMessageActions(div, message);
-      }
-    } else {
-      const safeContent = escapeHTML(message.content || '');
-      div.innerHTML = `<div class="user-message-text">${safeContent}</div>`;
-
-      const attachments = message.metadata && message.metadata.attachments ? message.metadata.attachments : [];
-      if (attachments.length) {
-        const attachContainer = document.createElement('div');
-        attachContainer.className = 'message-attachments';
-        attachments.forEach(att => {
-          const row = document.createElement('div');
-          row.className = 'attachment-row';
-          row.innerHTML = `<div class="att-icon">📎</div><div class="file-name">${escapeHTML(att.name)}</div>`;
-          attachContainer.appendChild(row);
-        });
-        div.appendChild(attachContainer);
-      }
-    }
-
-    const timestampEl = document.createElement('div');
-    timestampEl.className = 'message-timestamp';
-    timestampEl.textContent = formatMessageTimestamp(message);
-    wrapper.appendChild(timestampEl);
-
-    chatWindow.appendChild(wrapper);
-  });
-  scrollToBottom();
-}
-
-function renderSuggestedFollowUps(container, message) {
-  const followUps = Array.isArray(message.metadata && message.metadata.follow_up_questions)
-    ? message.metadata.follow_up_questions
-    : [];
-  if (!followUps.length) {
-    return;
+    if (session.project_id) items.push({ text: 'Remove from project', icon: ICONS.folderOut, action: () => moveChat(session.session_id, null) });
+    items.push({ text: 'New project…', icon: ICONS.plus, action: async () => {
+      const name = await promptDialog({ title: 'New project', text: 'The chat will be moved into it.', placeholder: 'Project name', ok: 'Create and move' });
+      if (!name) return;
+      try {
+        const { project } = await api('/api/projects', { method: 'POST', body: { name } });
+        state.expandedProjects.add(project.project_id);
+        await moveChat(session.session_id, project.project_id);
+      } catch (error) { toast(error.message); }
+    } });
+    return items;
   }
 
-  const followUpContainer = document.createElement('div');
-  followUpContainer.className = 'message-follow-ups';
-
-    const titleDiv = document.createElement('div');
-    titleDiv.className = 'follow-up-title';
-    titleDiv.textContent = 'Suggested follow-up questions';
-    followUpContainer.appendChild(titleDiv);
-
-    const chipsContainer = document.createElement('div');
-    chipsContainer.className = 'follow-up-chips-container';
-    
-    followUps.forEach((q, index) => {
-      const chip = document.createElement('button');
-      chip.className = 'follow-up-chip';
-      chip.innerHTML = `<span class="chip-number">${index + 1}</span><span class="chip-text">${escapeHTML(q)}</span>`;
-      chip.addEventListener('click', () => {
-        if (!messageInput) return;
-        messageInput.value = q;
-        resizeTextArea();
-        messageInput.focus();
-        handleUserSend();
-        // Scroll to show new message after a small delay to ensure render
-        setTimeout(() => {
-          isAutoScrollEnabled = true;
-          scrollToBottom();
-        }, 100);
-      });
-      chipsContainer.appendChild(chip);
-    });
-  followUpContainer.appendChild(chipsContainer);
-  container.appendChild(followUpContainer);
-}
-
-function updateSessionCounters(session) {
-  if (!session) return;
-  const messages = getMessagesForSession(session.session_id);
-  session.message_count = messages.length;
-  session.updated_at = nowISO();
-  if (messages.length) {
-    session.last_message_at = messages[messages.length - 1].created_at;
+  function chatMenu(id, anchor) {
+    const session = state.sessions.find((s) => s.session_id === id) || (state.current && state.current.session_id === id ? state.current : null);
+    if (!session) return;
+    openMenu(anchor, [
+      { text: 'Rename', icon: ICONS.pencil, action: () => startRename(id) },
+      { text: 'Copy link', icon: ICONS.link, action: () => copyText(`${location.origin}${location.pathname}#c=${encodeURIComponent(id)}`, 'Link copied') },
+      { text: 'Export chat (Markdown)', icon: ICONS.md, action: () => { window.location.href = `${API}/api/chat/sessions/${encodeURIComponent(id)}/export`; } },
+      '-',
+      ...moveItems(session),
+      '-',
+      { text: 'Delete', icon: ICONS.trash, danger: true, action: () => deleteChat(id) },
+    ], anchor.closest('.row'));
   }
-}
 
-function addMessage(role, content, metadata) {
-  const session = getCurrentSession();
-  if (!session) return null;
-  const message = createMessage(session.session_id, role, content);
-  if (metadata && typeof metadata === 'object') {
-    message.metadata = Object.assign(message.metadata || {}, metadata);
+  function projectMenu(id, anchor) {
+    const project = state.projects.find((p) => p.project_id === id);
+    if (!project) return;
+    openMenu(anchor, [
+      { text: 'New chat in project', icon: ICONS.plus, action: () => newChat(id) },
+      { text: 'Rename project', icon: ICONS.pencil, action: async () => {
+        const name = await promptDialog({ title: 'Rename project', value: project.name, ok: 'Rename' });
+        if (!name || name === project.name) return;
+        try { await api(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: { name } }); loadWorkspace(); }
+        catch (error) { toast(error.message); }
+      } },
+      '-',
+      { text: 'Delete project', icon: ICONS.trash, danger: true, action: async () => {
+        const ok = await confirmDialog({ title: 'Delete project?', text: `“${project.name}” will be deleted. Its chats are kept and move back to the main list.`, ok: 'Delete project', danger: true });
+        if (!ok) return;
+        try { await api(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }); loadWorkspace(); }
+        catch (error) { toast(error.message); }
+      } },
+    ], anchor.closest('.row'));
   }
-  const messages = getMessagesForSession(session.session_id);
-  messages.push(message);
-  messagesBySession[session.session_id] = messages;
-  updateSessionCounters(session);
-  renderSessions();
-  renderMessages();
-  updateWelcomeCard();
-  return message;
-}
 
-async function addAssistantMessage() {
-  const session = getCurrentSession();
-  if (!session) return null;
-
-  const assistantMessage = createMessage(
-    session.session_id,
-    'assistant',
-    'Hello! I am CLA, your legal chatbot. I can help you with contract disputes, recovery options, insolvency questions and corporate law guidance.'
-  );
-
-  try {
-    const savedAssistantMessage = await sendMessageToSession(session.session_id, assistantMessage);
-    const messages = getMessagesForSession(session.session_id);
-    messages.push(savedAssistantMessage);
-    messagesBySession[session.session_id] = messages;
-    updateSessionCounters(session);
-    renderSessions();
-    renderMessages();
-    updateWelcomeCard();
-    return savedAssistantMessage;
-  } catch (error) {
-    console.error('Unable to save assistant message', error);
+  function startRename(id) {
+    if (!state.sessions.some((s) => s.session_id === id)) {
+      // A chat not in the list yet (no answer saved): rename from the dialog.
+      return renameViaDialog(id);
+    }
+    if (document.documentElement.classList.contains('sidebar-collapsed') && !isMobile()) return renameViaDialog(id);
+    state.renameId = id;
+    renderSidebar();
     return null;
   }
-}
 
-async function createNewSession() {
-  const activeEmptyDraft = currentSessionId && sessions.find(session => session.session_id === currentSessionId && session.isDraft && isEmptyDraftSession(session));
-  if (activeEmptyDraft) {
-    activeSessionMenuId = null;
-    renderSessions();
-    renderMessages();
-    updateWelcomeCard();
-    return;
+  async function renameViaDialog(id) {
+    const current = state.sessions.find((s) => s.session_id === id) || state.current;
+    const title = await promptDialog({ title: 'Rename chat', value: current ? current.title : '', ok: 'Rename' });
+    if (!title) return;
+    try {
+      await api(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: { title } });
+      if (state.current && state.current.session_id === id) { state.current.title = title; renderChatTitle(); }
+      loadWorkspace();
+    } catch (error) { toast('Could not rename the chat.'); }
   }
 
-  discardEmptyDraftSession();
-
-  const session = createDraftSession();
-  sessions.unshift(session);
-  messagesBySession[session.session_id] = [];
-  setCurrentSession(session.session_id);
-
-  activeSessionMenuId = null;
-  renderSessions();
-  renderMessages();
-  updateWelcomeCard();
-}
-
-async function selectSession(sessionId) {
-  discardEmptyDraftSession(sessionId);
-  setCurrentSession(sessionId);
-
-  activeSessionMenuId = null;
-
-  try {
-    const messages = await fetchSessionMessages(sessionId);
-    messagesBySession[sessionId] = messages;
-  } catch (error) {
-    console.error('Unable to load session messages', error);
+  async function moveChat(id, projectId) {
+    try {
+      await api(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: { project_id: projectId } });
+      if (projectId) { state.expandedProjects.add(projectId); localStorage.setItem('cla-open-projects', JSON.stringify([...state.expandedProjects])); }
+      if (state.current && state.current.session_id === id) state.current.project_id = projectId;
+      await loadWorkspace();
+      const project = state.projects.find((p) => p.project_id === projectId);
+      toast(project ? `Moved to “${project.name}”` : 'Removed from the project');
+    } catch (error) { toast(error.message); }
   }
 
-  renderSessions();
-  renderMessages();
-  updateWelcomeCard();
-  
-  // Re-enable auto-scroll when switching sessions
-  isAutoScrollEnabled = true;
-  requestAnimationFrame(() => {
-    scrollToBottom();
+  async function deleteChat(id) {
+    const session = state.sessions.find((s) => s.session_id === id);
+    const ok = await confirmDialog({ title: 'Delete chat?', text: `“${session ? session.title : 'This chat'}” will be deleted for everyone using CLA Online.`, ok: 'Delete', danger: true });
+    if (!ok) return;
+    try {
+      await api(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (state.current && state.current.session_id === id) newChat();
+      await loadWorkspace();
+      toast('Chat deleted');
+    } catch (error) { toast('Could not delete the chat.'); }
+  }
+
+  // ---- Dialogs ------------------------------------------------------------
+
+  function dialog({ title, text = '', input = false, value = '', placeholder = '', ok = 'OK', danger = false }) {
+    return new Promise((resolve) => {
+      el.dialogTitle.textContent = title;
+      el.dialogText.textContent = text;
+      el.dialogText.hidden = !text;
+      el.dialogInput.hidden = !input;
+      el.dialogInput.value = value;
+      el.dialogInput.placeholder = placeholder;
+      el.dialogError.textContent = '';
+      el.dialogOk.textContent = ok;
+      el.dialogOk.className = `btn ${danger ? 'danger' : 'primary'}`;
+      el.dialog.hidden = false;
+      (input ? el.dialogInput : el.dialogOk).focus();
+      if (input) el.dialogInput.select();
+      const done = (result) => {
+        el.dialog.hidden = true;
+        el.dialogOk.onclick = null; el.dialogCancel.onclick = null; el.dialog.onkeydown = null; el.dialog.onclick = null;
+        resolve(result);
+      };
+      el.dialogOk.onclick = () => {
+        if (input) {
+          const v = el.dialogInput.value.trim();
+          if (!v) { el.dialogError.textContent = 'Please enter a name.'; return; }
+          done(v);
+        } else done(true);
+      };
+      el.dialogCancel.onclick = () => done(input ? null : false);
+      el.dialog.onclick = (event) => { if (event.target === el.dialog) done(input ? null : false); };
+      el.dialog.onkeydown = (event) => {
+        if (event.key === 'Escape') done(input ? null : false);
+        if (event.key === 'Enter' && input) { event.preventDefault(); el.dialogOk.click(); }
+      };
+    });
+  }
+  const promptDialog = (options) => dialog({ ...options, input: true });
+  const confirmDialog = (options) => dialog(options);
+
+  async function copyText(text, message = 'Copied') {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      const area = document.createElement('textarea');
+      area.value = text; document.body.appendChild(area); area.select();
+      try { document.execCommand('copy'); } catch (__) { /* nothing more to try */ }
+      area.remove();
+    }
+    toast(message);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Chat view
+  // ---------------------------------------------------------------------------
+
+  function renderChatTitle() {
+    const has = Boolean(state.current && state.messages.length);
+    el.navbarChat.hidden = !has;
+    el.chatTitleText.textContent = (state.current && state.current.title) || 'New chat';
+    document.title = has ? `${el.chatTitleText.textContent} · CLA Online` : 'CLA Online · Corporate Law Adviser';
+  }
+  el.chatTitleBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (state.current) chatMenu(state.current.session_id, el.chatTitleBtn);
   });
-}
 
-function toggleSessionMenu(sessionId) {
-  activeSessionMenuId = activeSessionMenuId === sessionId ? null : sessionId;
-  renderSessions();
-}
-
-function closeSessionMenu() {
-  if (activeSessionMenuId !== null) {
-    activeSessionMenuId = null;
-    renderSessions();
+  function setHasChat(has) {
+    el.app.classList.toggle('has-chat', has);
+    renderChatTitle();
   }
-}
 
-async function persistDraftSessionIfNeeded() {
-  const session = getCurrentSession();
-  if (!session || !session.isDraft) return session;
+  function newChat(projectId = null) {
+    if (state.busy) { toast('Please wait for the current answer to finish.'); return; }
+    state.current = null;
+    state.messages = [];
+    state.pendingProjectId = projectId;
+    el.thread.innerHTML = '';
+    closePanel();
+    setHasChat(false);
+    history.replaceState(null, '', location.pathname);
+    renderSidebar();
+    el.input.value = '';
+    autosize();
+    el.input.placeholder = projectId
+      ? `New chat in “${(state.projects.find((p) => p.project_id === projectId) || {}).name || 'project'}” — ask a question…`
+      : 'Ask a corporate law question…';
+    el.input.focus();
+  }
+  el.newChat.addEventListener('click', () => { newChat(); if (isMobile()) toggleSidebar(false); });
+  el.newChatTop.addEventListener('click', () => newChat());
+  el.brandHome.addEventListener('click', (event) => { event.preventDefault(); newChat(); });
 
-  try {
-    const persistedSession = await persistSession({
-      session_id: session.session_id,
-      user_id: session.user_id || getCurrentUserId(),
-      title: session.title || 'New chat',
-      mode: session.mode || 'chat',
-      created_at: session.created_at || nowISO(),
-      updated_at: session.updated_at || nowISO(),
-      last_message_at: session.last_message_at || nowISO(),
-      message_count: session.message_count || 0,
-      status: session.status || SESSION_STATUS.ACTIVE,
-    });
-
-    const draftMessages = messagesBySession[session.session_id] || [];
-    const persistedSessionId = persistedSession.session_id || persistedSession.id || persistedSession._id || session.session_id;
-    messagesBySession[persistedSessionId] = draftMessages;
-    if (persistedSessionId !== session.session_id) {
-      delete messagesBySession[session.session_id];
+  async function openChat(id, { scroll = 'bottom' } = {}) {
+    if (state.busy) { toast('Please wait for the current answer to finish.'); return; }
+    try {
+      const data = await api(`/api/chat/sessions/${encodeURIComponent(id)}/messages`);
+      state.current = data.session || { session_id: id, title: 'Chat' };
+      state.messages = (data.messages || []).map(fromServer);
+      state.pendingProjectId = null;
+      closePanel();
+      renderThread();
+      setHasChat(state.messages.length > 0);
+      history.replaceState(null, '', `#c=${encodeURIComponent(id)}`);
+      renderSidebar();
+      if (scroll === 'bottom') requestAnimationFrame(() => { el.conversation.scrollTop = el.conversation.scrollHeight; });
+    } catch (error) {
+      toast(error.status === 404 ? 'That chat no longer exists.' : 'Could not open the chat.');
+      if (error.status === 404) newChat();
     }
-
-    const index = sessions.findIndex(item => item.session_id === session.session_id);
-    if (index !== -1) {
-      sessions[index] = { ...persistedSession, isDraft: false };
-    }
-
-    currentSessionId = persistedSessionId;
-    return sessions.find(item => item.session_id === persistedSessionId) || null;
-  } catch (error) {
-    console.error('Unable to persist draft session', error);
-    return session;
-  }
-}
-
-async function handleUserSend() {
-  if (!messageInput || isSendingMessage) return;
-  const text = messageInput.value.trim();
-
-  if (!text && selectedFiles.length === 0) return;
-
-  if (selectedFiles.some(entry => entry.status === 'uploading')) {
-    flashAttachmentNotice('Please wait for the attachment to finish uploading.');
-    return;
   }
 
-  isSendingMessage = true;
-  setSendButtonState(true);
-  activeAbortController = new AbortController();
-
-  const currentSession = getCurrentSession();
-  let activeSession = currentSession;
-  if (currentSession && currentSession.isDraft) {
-    activeSession = await persistDraftSessionIfNeeded();
-  }
-  if (activeSession) {
-    setCurrentSession(activeSession.session_id);
-  }
-
-  // Attachment metadata persisted alongside the message (name/size for display in history).
-  const attachmentsMeta = selectedFiles.map(entry => ({
-    name: entry.file.name,
-    size: entry.file.size,
-    type: entry.file.type,
-    lastModified: entry.file.lastModified,
-    key: entry.key,
-    status: entry.status
-  }));
-
-  // Extracted text sent to the LLM as additional context (not persisted in message history).
-  const attachmentsForContext = selectedFiles
-    .filter(entry => entry.status === 'ready' && entry.text)
-    .map(entry => ({ name: entry.file.name, text: entry.text }));
-
-  // Add the user message locally first and preserve the generated message ID for later persistence.
-  const userMsg = addMessage('user', text || '', { attachments: attachmentsMeta });
-
-  // Clear input fields immediately
-  messageInput.value = '';
-  resizeTextArea();
-  selectedFiles = [];
-  if (fileUpload) fileUpload.value = '';
-  renderAttachmentPreview();
-
-  const thinkingMessageId = 'thinking-' + Date.now();
-  const sessionId = currentSessionId;
-  const progressRequestId = `req-${generateId()}`;
-  const thinkingMsg = {
-    message_id: thinkingMessageId,
-    session_id: sessionId,
-    role: 'assistant',
-    content: cleanLoadingText('Preparing your response'),
-    created_at: nowISO(),
-    metadata: { isThinking: true }
-  };
-
-  if (!messagesBySession[sessionId]) {
-    messagesBySession[sessionId] = [];
-  }
-  messagesBySession[sessionId].push(thinkingMsg);
-  renderMessages();
-  updateWelcomeCard();
-  startBackendProgressPolling(sessionId, thinkingMessageId, progressRequestId);
-
-  try {
-    const response = await fetch(`${getApiBaseUrl()}/api/ask`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      signal: activeAbortController ? activeAbortController.signal : undefined,
-      body: JSON.stringify({ question: text, attachments: attachmentsForContext, requestId: progressRequestId })
-    });
-
-    if (!response.ok) {
-      throw new Error(`Server returned status ${response.status}`);
-    }
-
-    const data = await response.json();
-    const answerContent = data.answer || data.response || data.content || '';
-    const followUps = Array.isArray(data.follow_up_questions)
-      ? data.follow_up_questions
-      : (Array.isArray(data.followUpQuestions)
-        ? data.followUpQuestions
-        : (Array.isArray(data.suggestions)
-          ? data.suggestions
-          : (Array.isArray(data.followUps)
-            ? data.followUps
-            : [])));
-    const sources = data.sources || data.source || [];
-    const evaluation = data.evaluation || data.ragas_evaluation || null;
-    const route = data.route || null;
-    const searchResults = data.searchResults || data.search_results || [];
-
-    const persistPayload = {
-      message_id: userMsg.message_id,
-      content: text || '',
-      metadata: {
-        attachments: attachmentsMeta
-      },
-      assistantMessage: {
-        content: answerContent,
-        metadata: {
-          follow_up_questions: Array.isArray(followUps) ? followUps : [],
-          sources: Array.isArray(sources) ? sources : [],
-          citationFormat: data.citationFormat || null,
-          query: text || '',
-          evaluation,
-          route,
-          searchResults: Array.isArray(searchResults) ? searchResults : []
-        }
-      }
+  function fromServer(m) {
+    const meta = m.metadata || {};
+    return {
+      id: m.message_id,
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content || '',
+      created_at: m.created_at,
+      sources: Array.isArray(meta.sources) ? meta.sources : [],
+      suggestions: Array.isArray(meta.suggestions) ? meta.suggestions : (Array.isArray(meta.follow_up_questions) ? meta.follow_up_questions : []),
+      noAnswer: meta.no_answer || null,
+      feedback: meta.feedback ? meta.feedback.rating : null,
+      error: Boolean(meta.error),
     };
-
-    // Render response immediately to user interface
-    clearProcessingIndicator();
-    messagesBySession[sessionId] = messagesBySession[sessionId].filter(m => m.message_id !== thinkingMessageId);
-
-    const assistantMsgObj = {
-      message_id: 'assistant-' + Date.now(),
-      session_id: sessionId,
-      user_id: getCurrentUserId(),
-      role: 'assistant',
-      content: answerContent,
-      created_at: nowISO(),
-      metadata: persistPayload.assistantMessage.metadata
-    };
-
-    messagesBySession[sessionId].push(assistantMsgObj);
-    messagesToAnimate.add(assistantMsgObj.message_id);
-    renderMessages();
-    renderSessions();
-
-    // Persist to MongoDB in background without blocking UI rendering
-    sendMessageToSession(sessionId, persistPayload).then(saveResult => {
-      if (saveResult && saveResult.assistantMessage) {
-        // Update local object with persistent backend message_id if available
-        assistantMsgObj.message_id = saveResult.assistantMessage.message_id;
-      }
-      if (saveResult && saveResult.session) {
-        const session = getCurrentSession();
-        if (session) {
-          if (saveResult.session.title) session.title = saveResult.session.title;
-          if (saveResult.session.updated_at) session.updated_at = saveResult.session.updated_at;
-          if (saveResult.session.last_message_at) session.last_message_at = saveResult.session.last_message_at;
-          if (typeof saveResult.session.message_count === 'number') session.message_count = saveResult.session.message_count;
-        }
-        renderSessions();
-      }
-    }).catch(err => {
-      console.warn('[Chatbot UI] Background message persistence notice:', err);
-    });
-  } catch (error) {
-    if (error.name === 'AbortError') {
-      console.log('[RAG] Generation request aborted by user.');
-      return;
-    }
-    console.error('Failed to send message:', error);
-    clearProcessingIndicator();
-    messagesBySession[sessionId] = messagesBySession[sessionId].filter(m => m.message_id !== thinkingMessageId);
-    messagesBySession[sessionId].push({
-      message_id: 'error-' + Date.now(),
-      session_id: sessionId,
-      role: 'assistant',
-      content: 'I apologize, but I encountered an error while processing your request. Please try again. Error: ' + error.message,
-      created_at: nowISO(),
-      metadata: { isError: true }
-    });
-  } finally {
-    isSendingMessage = false;
-    activeAbortController = null;
-    setSendButtonState(false);
-    renderSessions();
-    renderMessages();
-    updateWelcomeCard();
-  }
-}
-
-function debounceSearch() {
-  clearTimeout(searchDebounceTimer);
-  searchDebounceTimer = setTimeout(handleSessionSearch, 300);
-}
-
-async function handleSessionSearch() {
-  sessionSearchQuery = sessionSearchInput?.value.trim() || '';
-  if (!sessionSearchQuery) {
-    filteredSessionIds = [];
-    renderSessions();
-    return;
   }
 
-  const query = sessionSearchQuery.toLowerCase();
-  filteredSessionIds = sessions.filter(session => {
-    if (session.session_id.toLowerCase().includes(query)) return true;
-    if (session.title && session.title.toLowerCase().includes(query)) return true;
-    const messages = getMessagesForSession(session.session_id);
-    return messages.some(message => message.content.toLowerCase().includes(query));
-  }).map(session => session.session_id);
-  renderSessions();
-
-  const remoteSessionIds = await searchChatSessions(sessionSearchQuery);
-  if (remoteSessionIds && remoteSessionIds.length > 0) {
-    const merged = new Set([...filteredSessionIds, ...remoteSessionIds]);
-    filteredSessionIds = Array.from(merged);
-    renderSessions();
-  }
-}
-
-function resizeTextArea() {
-  if (!messageInput) return;
-  messageInput.style.height = 'auto';
-  messageInput.style.height = `${messageInput.scrollHeight}px`;
-}
-
-sendBtn?.addEventListener('click', () => {
-  if (isSendingMessage) {
-    handleStopGenerating();
-  } else {
-    handleUserSend();
-  }
-});
-
-messageInput?.addEventListener('keydown', event => {
-  if (event.key === 'Enter' && !event.shiftKey) {
-    event.preventDefault();
-    if (!isSendingMessage) {
-      handleUserSend();
-    }
-  }
-});
-
-messageInput?.addEventListener('input', () => {
-  resizeTextArea();
-});
-
-document.querySelectorAll('.suggestion-btn').forEach(button => {
-  button.addEventListener('click', () => {
-    if (!messageInput) return;
-    messageInput.value = button.textContent.trim();
-    resizeTextArea();
-    messageInput.focus();
-  });
-});
-
-newChatButton?.addEventListener('click', () => {
-  createNewSession();
-});
-
-uploadBtn?.addEventListener('click', () => {
-  fileUpload?.click();
-});
-
-const MAX_ATTACHMENTS = 5;
-const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024; // 15MB, mirrors backend limit
-const SUPPORTED_ATTACHMENT_EXTENSIONS = ['.pdf', '.docx'];
-
-function getFileKey(file) {
-  return `${file.name}-${file.size}-${file.lastModified}`;
-}
-
-function isSupportedAttachmentType(file) {
-  const lowerName = (file.name || '').toLowerCase();
-  return SUPPORTED_ATTACHMENT_EXTENSIONS.some(ext => lowerName.endsWith(ext));
-}
-
-function renderAttachmentPreview() {
-  const preview = document.getElementById('attachmentPreview');
-  if (!preview) return;
-  if (selectedFiles.length === 0) {
-    preview.style.display = 'none';
-    preview.innerHTML = '';
-    return;
-  }
-  const list = document.createElement('div');
-  list.className = 'attachment-list';
-  selectedFiles.forEach((entry) => {
-    const row = document.createElement('div');
-    row.className = `attachment-row status-${entry.status}`;
-    const statusIcon = entry.status === 'uploading' ? '<div class="att-icon att-spinner" aria-hidden="true"></div>' : '<div class="att-icon">📎</div>';
-    const statusText = entry.status === 'error' ? `<div class="file-error">${escapeHTML(entry.error || 'Could not read this file.')}</div>` : '';
-    row.innerHTML = `
-      ${statusIcon}
-      <div class="file-name-wrap">
-        <div class="file-name">${escapeHTML(entry.file.name)}</div>
-        ${statusText}
-      </div>
-      <button type="button" class="remove-attachment" data-key="${entry.key}" aria-label="Remove ${escapeHTML(entry.file.name)}">×</button>
-    `;
-    list.appendChild(row);
-  });
-  preview.innerHTML = '';
-  preview.appendChild(list);
-  preview.style.display = 'block';
-  preview.querySelectorAll('.remove-attachment').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      const key = btn.getAttribute('data-key');
-      selectedFiles = selectedFiles.filter(entry => entry.key !== key);
-      renderAttachmentPreview();
-    });
-  });
-}
-
-let attachmentNoticeTimeout = null;
-function flashAttachmentNotice(message) {
-  const preview = document.getElementById('attachmentPreview');
-  if (!preview) return;
-  let notice = preview.querySelector('.attachment-notice');
-  if (!notice) {
-    notice = document.createElement('div');
-    notice.className = 'attachment-notice';
-    preview.insertBefore(notice, preview.firstChild);
-  }
-  notice.textContent = message;
-  clearTimeout(attachmentNoticeTimeout);
-  attachmentNoticeTimeout = setTimeout(() => notice.remove(), 2500);
-}
-
-async function uploadAttachment(entry) {
-  const formData = new FormData();
-  formData.append('files', entry.file, entry.file.name);
-
-  try {
-    const response = await fetch(`${getApiBaseUrl()}/api/attachments/upload`, {
-      method: 'POST',
-      body: formData
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(data.error || 'Upload failed.');
-    }
-    const result = (data.attachments && data.attachments[0]) || null;
-    if (!result || result.status !== 'ready') {
-      throw new Error((result && result.error) || 'This file could not be processed.');
-    }
-    entry.status = 'ready';
-    entry.text = result.text;
-  } catch (error) {
-    entry.status = 'error';
-    entry.error = error.message || 'Upload failed. Please try again.';
-  }
-  renderAttachmentPreview();
-}
-
-fileUpload?.addEventListener('change', () => {
-  const newFiles = Array.from(fileUpload.files || []);
-  if (newFiles.length === 0) return;
-
-  const existingKeys = new Set(selectedFiles.map(entry => entry.key));
-  for (const file of newFiles) {
-    if (selectedFiles.length >= MAX_ATTACHMENTS) break;
-    const key = getFileKey(file);
-    if (existingKeys.has(key)) continue;
-    existingKeys.add(key);
-
-    if (!isSupportedAttachmentType(file)) {
-      selectedFiles.push({ file, key, status: 'error', text: null, error: 'Only PDF and DOCX files are supported.' });
-      continue;
-    }
-    if (file.size > MAX_ATTACHMENT_BYTES) {
-      selectedFiles.push({ file, key, status: 'error', text: null, error: 'File exceeds the 15MB attachment limit.' });
-      continue;
-    }
-
-    const entry = { file, key, status: 'uploading', text: null, error: null };
-    selectedFiles.push(entry);
-    uploadAttachment(entry);
+  function renderThread() {
+    el.thread.innerHTML = state.messages.map((m, i) => messageHtml(m, i)).join('');
+    markLatest();
   }
 
-  // reset native input so same files can be selected again
-  if (fileUpload) fileUpload.value = '';
-  renderAttachmentPreview();
-});
-
-sessionSearchInput?.addEventListener('input', () => {
-  debounceSearch();
-});
-
-document.addEventListener('click', (event) => {
-  const clickedMenu = event.target.closest('.session-menu');
-  const clickedMoreButton = event.target.closest('.session-more-btn');
-  if (activeSessionMenuId && !clickedMenu && !clickedMoreButton) {
-    closeSessionMenu();
+  function markLatest() {
+    const nodes = el.thread.querySelectorAll('.msg-assistant');
+    nodes.forEach((n, i) => n.classList.toggle('latest', i === nodes.length - 1));
   }
-});
 
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') {
-    if (activeSessionMenuId) {
-      closeSessionMenu();
-    } else if (pendingDeleteSessionId) {
-      closeDeleteDialog();
-    }
-  }
-});
-
-setupSidebarResizer();
-
-const deleteDialogOverlay = document.getElementById('deleteDialogOverlay');
-const deleteDialogTitle = document.getElementById('deleteDialogTitle');
-const deleteDialogDescription = document.getElementById('deleteDialogDescription');
-const deleteErrorText = document.getElementById('deleteErrorText');
-const deleteConfirmBtn = document.getElementById('confirmDeleteBtn');
-const deleteCancelBtn = document.getElementById('cancelDeleteBtn');
-
-function openDeleteDialog(sessionId) {
-  pendingDeleteSessionId = sessionId;
-  activeSessionMenuId = null;
-  renderSessions();
-  if (deleteDialogOverlay) deleteDialogOverlay.hidden = false;
-  if (deleteDialogTitle) deleteDialogTitle.textContent = 'Delete chat?';
-  if (deleteDialogDescription) deleteDialogDescription.textContent = 'This chat will be permanently deleted from your chat history.';
-  if (deleteErrorText) deleteErrorText.textContent = '';
-  if (deleteConfirmBtn) {
-    deleteConfirmBtn.disabled = false;
-    deleteConfirmBtn.textContent = 'Delete';
-  }
-}
-
-function closeDeleteDialog() {
-  pendingDeleteSessionId = null;
-  if (deleteDialogOverlay) deleteDialogOverlay.hidden = true;
-  if (deleteErrorText) deleteErrorText.textContent = '';
-  if (deleteConfirmBtn) {
-    deleteConfirmBtn.disabled = false;
-    deleteConfirmBtn.textContent = 'Delete';
-  }
-}
-
-async function deleteSessionFromBackend(sessionId) {
-  const debugMode = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-  if (debugMode) {
-    console.debug('[deleteSession] sessionId', sessionId);
-  }
-  const response = await fetch(`${getApiBaseUrl()}/api/chat/sessions/${encodeURIComponent(sessionId)}`, {
-    method: 'DELETE',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-user-id': getCurrentUserId()
-    }
-  });
-  if (debugMode) {
-    console.debug('[deleteSession] status', response.status);
-  }
-  let payload = {};
-  try { payload = await response.json(); } catch (error) { payload = {}; }
-  if (!response.ok) {
-    throw new Error(payload.error || 'Unable to delete chat right now.');
-  }
-  return payload;
-}
-
-async function removeSessionFromFrontState(sessionId) {
-  const sessionIndex = sessions.findIndex(session => session.session_id === sessionId);
-  if (sessionIndex === -1) return;
-  const remainingSessions = sessions.filter(session => session.session_id !== sessionId);
-  delete messagesBySession[sessionId];
-
-  let nextSessions = remainingSessions;
-  let nextCurrentSessionId = currentSessionId;
-
-  if (currentSessionId === sessionId) {
-    if (remainingSessions.length > 0) {
-      const fallbackIndex = Math.min(sessionIndex, remainingSessions.length - 1);
-      nextCurrentSessionId = remainingSessions[fallbackIndex].session_id;
+  function sourceMeta(s) {
+    const parts = [];
+    if (s.is_book) {
+      if (s.edition) parts.push(`${s.edition} edition`);
+      if (s.page_label || s.page_number) parts.push(`p. ${s.page_label || s.page_number}`);
     } else {
-      const replacement = await persistSession(createSession());
-      nextSessions = [replacement];
-      nextCurrentSessionId = replacement.session_id;
-      messagesBySession[replacement.session_id] = [];
+      if (s.type_label) parts.push(s.type_label);
+      if (s.doc_date) parts.push(formatDate(s.doc_date));
     }
+    return parts.join(' · ');
+  }
+  function formatDate(value) {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? String(value).slice(0, 10) : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
   }
 
-  sessions = nextSessions;
-  setCurrentSession(nextCurrentSessionId);
-
-  if (sessionSearchQuery) {
-    filteredSessionIds = filteredSessionIds.filter(id => id !== sessionId);
-  }
-  renderSessions();
-  renderMessages();
-  updateWelcomeCard();
-}
-
-async function handleDeleteConfirm() {
-  if (isDeletingSession || !pendingDeleteSessionId) return;
-  isDeletingSession = true;
-  if (deleteConfirmBtn) {
-    deleteConfirmBtn.disabled = true;
-    deleteConfirmBtn.textContent = 'Deleting...';
-  }
-  try {
-    await deleteSessionFromBackend(pendingDeleteSessionId);
-    await removeSessionFromFrontState(pendingDeleteSessionId);
-    closeDeleteDialog();
-    activeSessionMenuId = null;
-    renderSessions();
-  } catch (error) {
-    if (deleteErrorText) {
-      deleteErrorText.textContent = error.message || 'Unable to delete chat right now.';
+  function messageHtml(m, index) {
+    if (m.role === 'user') {
+      return `<div class="msg msg-user" data-index="${index}">
+        <div class="bubble">${escapeHtml(m.content)}</div>
+        <div class="msg-tools">
+          <span class="msg-time">${escapeHtml(formatTime(m.created_at))}</span>
+          <button type="button" class="tool-btn" data-act="copy-q" aria-label="Copy question" title="Copy">${ICONS.copy}</button>
+          <button type="button" class="tool-btn" data-act="edit" aria-label="Edit question" title="Edit and resend">${ICONS.edit}</button>
+        </div>
+      </div>`;
     }
-  } finally {
-    isDeletingSession = false;
-    if (deleteConfirmBtn) {
-      deleteConfirmBtn.disabled = false;
-      deleteConfirmBtn.textContent = 'Delete';
+    if (m.pending) {
+      return `<div class="msg msg-assistant" data-index="${index}">
+        <div class="status"><span class="status-dot"></span><span class="status-text">${escapeHtml(m.status || 'Researching your question')}</span>
+        <span class="status-steps" aria-hidden="true">${[1, 2, 3, 4].map((n) => `<i class="${(m.stage || 0) >= n ? 'done' : ''}"></i>`).join('')}</span></div>
+        ${m.draft ? `<div class="answer draft">${renderMarkdown(cleanDraft(m.draft))}</div>` : ''}
+      </div>`;
     }
-  }
-}
-
-deleteCancelBtn?.addEventListener('click', () => {
-  closeDeleteDialog();
-});
-
-deleteConfirmBtn?.addEventListener('click', () => {
-  handleDeleteConfirm();
-});
-deleteDialogOverlay?.addEventListener('click', (event) => {
-  if (event.target === deleteDialogOverlay) {
-    closeDeleteDialog();
-  }
-});
-
-function createSessionFromBackend(sessionData) {
-  return {
-    session_id: sessionData.session_id || generateId(),
-    user_id: sessionData.user_id || getCurrentUserId(),
-    title: sessionData.title || 'New chat',
-    mode: sessionData.mode || 'chat',
-    created_at: sessionData.created_at || nowISO(),
-    updated_at: sessionData.updated_at || nowISO(),
-    last_message_at: sessionData.last_message_at || nowISO(),
-    message_count: sessionData.message_count || 0,
-    status: sessionData.status || SESSION_STATUS.ACTIVE,
-  };
-}
-
-async function fetchChatSessions() {
-  isLoadingSessions = true;
-
-  try {
-    const response = await fetch(
-      `${getApiBaseUrl()}/api/chat/sessions`,
-      {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': getCurrentUserId()
-        }
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error('Unable to load chat sessions');
+    if (m.error) {
+      return `<div class="msg msg-assistant" data-index="${index}">
+        <div class="error-box">${escapeHtml(m.content || 'Something went wrong. Please try again.')}</div>
+        <div class="msg-tools"><button type="button" class="tool-btn" data-act="regenerate">${ICONS.retry}<span>Try again</span></button></div>
+      </div>`;
     }
-
-    const data = await response.json();
-
-    return (data.sessions || []).map(
-      createSessionFromBackend
-    );
-  } catch (err) {
-    console.error('fetchChatSessions error:', err);
-    return [];
-  } finally {
-    isLoadingSessions = false;
-  }
-}
-
-async function fetchSessionMessages(sessionId) {
-  isLoadingMessages = true;
-
-  try {
-    const response = await fetch(
-      `${getApiBaseUrl()}/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
-      {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': getCurrentUserId()
-        }
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error('Unable to load session messages');
-    }
-
-    const data = await response.json();
-
-    return (data.messages || []).map(message => {
-      ensureMessageTimestamp(message);
-      if (message.role === 'assistant' && message.feedback === undefined) {
-        message.feedback = null;
-      }
-      return message;
-    });
-  } catch (err) {
-    console.error('fetchSessionMessages error:', err);
-    return messagesBySession[sessionId] || [];
-  } finally {
-    isLoadingMessages = false;
-  }
-}
-
-async function searchChatSessions(query) {
-  if (!query || !query.trim()) return [];
-  try {
-    const response = await fetch(
-      `${getApiBaseUrl()}/api/chat/sessions/search?q=${encodeURIComponent(query.trim())}`,
-      {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': getCurrentUserId()
-        }
-      }
-    );
-    if (!response.ok) return [];
-    const data = await response.json();
-    if (Array.isArray(data.sessions)) {
-      data.sessions.forEach(remoteSession => {
-        if (!sessions.some(s => s.session_id === remoteSession.session_id)) {
-          sessions.push(createSessionFromBackend(remoteSession));
-        }
-      });
-      return data.sessions.map(s => s.session_id);
-    }
-    return [];
-  } catch (err) {
-    console.error('searchChatSessions error:', err);
-    return [];
-  }
-}
-
-function exportSessionChat(sessionId) {
-  if (!sessionId) return;
-  const exportUrl = `${getApiBaseUrl()}/api/chat/sessions/${encodeURIComponent(sessionId)}/export?format=markdown`;
-  window.open(exportUrl, '_blank');
-}
-
-async function sendFeedback(sessionId, messageId, feedbackType) {
-  const response = await fetch(`${getApiBaseUrl()}/api/chat/feedback`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-user-id': getCurrentUserId()
-    },
-    body: JSON.stringify({
-      session_id: sessionId,
-      message_id: messageId,
-      feedback: feedbackType
-    })
-  });
-
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({}));
-    throw new Error(payload.error || 'Failed to save feedback');
+    const sources = m.sources || [];
+    const suggestions = (m.suggestions || []).filter((q) => typeof q === 'string' && q.trim()).slice(0, 3);
+    const sourcesHtml = sources.length ? `<div class="sources${sources.length <= 4 ? ' open' : ''}">
+        <button type="button" class="sources-toggle" data-act="toggle-sources">${ICONS.chevron}<span>${sources.length} source${sources.length === 1 ? '' : 's'}</span></button>
+        <ol class="source-list">${sources.map((s) => `<li><button type="button" class="source-item" data-source="${s.number}">
+          <span class="source-num">${s.number}</span>
+          <span class="source-text"><span class="source-title">${escapeHtml(s.title)}</span><span class="source-meta">${escapeHtml(sourceMeta(s))}</span></span>
+        </button></li>`).join('')}</ol>
+      </div>` : '';
+    const followHtml = suggestions.length && !m.noAnswer ? `<div class="followups"><div class="followups-label">Related questions</div>${suggestions.map((q) => `<button type="button" class="followup" data-ask="${escapeHtml(q)}">${ICONS.arrow}<span>${escapeHtml(q)}</span></button>`).join('')}</div>` : '';
+    return `<div class="msg msg-assistant" data-index="${index}">
+      <div class="answer${m.noAnswer ? ' no-answer' : ''}${m.justArrived ? ' swap' : ''}">${renderMarkdown(m.content)}</div>
+      ${sourcesHtml}
+      ${followHtml}
+      <div class="msg-tools">
+        <button type="button" class="tool-btn" data-act="copy" aria-label="Copy answer" title="Copy">${ICONS.copy}</button>
+        ${m.id ? `<button type="button" class="tool-btn" data-act="export" aria-label="Export answer" title="Export to Word or PDF">${ICONS.download}</button>` : ''}
+        <button type="button" class="tool-btn" data-act="regenerate" aria-label="Regenerate answer" title="Regenerate">${ICONS.retry}</button>
+        ${m.id ? `<button type="button" class="tool-btn${m.feedback === 'up' ? ' on' : ''}" data-act="up" aria-label="Good answer" title="Good answer" aria-pressed="${m.feedback === 'up'}">${ICONS.up}</button>
+        <button type="button" class="tool-btn${m.feedback === 'down' ? ' on' : ''}" data-act="down" aria-label="Poor answer" title="Poor answer" aria-pressed="${m.feedback === 'down'}">${ICONS.down}</button>` : ''}
+        <span class="msg-time">${escapeHtml(formatTime(m.created_at))}</span>
+      </div>
+    </div>`;
   }
 
-  return await response.json().catch(() => ({}));
-}
-
-async function sendMessageToSession(sessionId, messagePayload) {
-  const response = await fetch(`${getApiBaseUrl()}/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-user-id': getCurrentUserId(),
-    },
-    body: JSON.stringify(messagePayload),
-  });
-  if (!response.ok) {
-    throw new Error('Failed to send message');
+  function updateMessage(index) {
+    const node = el.thread.querySelector(`.msg[data-index="${index}"]`);
+    const html = messageHtml(state.messages[index], index);
+    if (node) node.outerHTML = html; else el.thread.insertAdjacentHTML('beforeend', html);
+    markLatest();
   }
-  return await response.json();
-}
 
-async function createChatSession(sessionPayload) {
-  const response = await fetch(`${getApiBaseUrl()}/api/chat/sessions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-user-id': getCurrentUserId(),
-    },
-    body: JSON.stringify(sessionPayload),
-  });
-  if (!response.ok) {
-    throw new Error('Failed to create session');
+  function nearBottom() {
+    return el.conversation.scrollHeight - el.conversation.scrollTop - el.conversation.clientHeight < 140;
   }
-  const payload = await response.json();
-  return payload.session || payload;
-}
+  function scrollToBottom(force) {
+    if (force || nearBottom()) el.conversation.scrollTop = el.conversation.scrollHeight;
+  }
 
-async function initSession() {
-  try {
-    // Setup auto-scroll listener
-    setupAutoScrollListener();
-    
-    const persistedSessions = await fetchChatSessions();
+  // ---- Thread interactions ----------------------------------------------
 
-    if (persistedSessions.length > 0) {
-      sessions = persistedSessions;
-      const firstSession = persistedSessions[0];
-      messagesBySession[firstSession.session_id] = [];
-      setCurrentSession(firstSession.session_id);
-      await selectSession(firstSession.session_id);
+  el.thread.addEventListener('click', (event) => {
+    const target = event.target.closest('button');
+    if (!target) return;
+    const msgNode = target.closest('.msg');
+    const index = msgNode ? Number(msgNode.dataset.index) : -1;
+    const m = state.messages[index];
+
+    if (target.classList.contains('cite')) {
+      const number = Number(target.dataset.n);
+      if (m && m.sources && m.sources.some((s) => s.number === number)) openPanel(index, number, claimFor(target), target);
       return;
     }
+    if (target.dataset.source) { openPanel(index, Number(target.dataset.source), '', target); return; }
+    if (target.dataset.ask) { fillInput(target.dataset.ask); return; }
+    const act = target.dataset.act;
+    if (!act || !m) return;
+    if (act === 'toggle-sources') { target.closest('.sources').classList.toggle('open'); return; }
+    if (act === 'copy') { copyText(plainAnswer(m), 'Answer copied'); flashCheck(target); return; }
+    if (act === 'copy-q') { copyText(m.content, 'Question copied'); return; }
+    if (act === 'export') { exportMenu(m, target); return; }
+    if (act === 'regenerate') { regenerate(index); return; }
+    if (act === 'edit') { startEdit(index); return; }
+    if (act === 'up' || act === 'down') { rate(index, act, target); }
+  });
 
-    await createNewSession();
-  } catch (error) {
-    console.error('Unable to initialize session state', error);
-    const fallbackSession = createSession();
-    sessions = [fallbackSession];
-    messagesBySession[fallbackSession.session_id] = [];
-    setCurrentSession(fallbackSession.session_id);
-    renderSessions();
-    renderMessages();
-    updateWelcomeCard();
+  function flashCheck(button) {
+    const original = button.innerHTML;
+    button.innerHTML = ICONS.check;
+    setTimeout(() => { button.innerHTML = original; }, 1200);
   }
-}
 
-void initSession();
+  function plainAnswer(m) {
+    let text = String(m.content || '')
+      .replace(/\[([^\]]+)\]\(#ask\)/g, '$1')
+      .replace(/==([^=]+)==/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/^#{1,6}\s+/gm, '');
+    if (m.sources && m.sources.length) {
+      text += `\n\nSources\n${m.sources.map((s) => `[${s.number}] ${s.title}${sourceMeta(s) ? ` (${sourceMeta(s)})` : ''}`).join('\n')}`;
+    }
+    return text.trim();
+  }
+
+  // The sentence a citation marker closes, shown above the source and used to find the
+  // matching passage.
+  function claimFor(button) {
+    const block = button.closest('p, li, blockquote, td');
+    if (!block) return '';
+    try {
+      const range = document.createRange();
+      range.setStart(block, 0);
+      range.setEndBefore(button);
+      const text = range.toString().replace(/\s+/g, ' ').trim();
+      const sentences = text.split(/(?<=[.?!])\s+(?=[A-Z(“"])/);
+      return (sentences[sentences.length - 1] || text).replace(/[\s\d]+$/, '').slice(-320).trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function exportMenu(m, anchor) {
+    openMenu(anchor, [
+      { text: 'Word document (.docx)', icon: ICONS.word, action: () => { window.location.href = `${API}/api/chat/messages/${encodeURIComponent(m.id)}/export?format=docx`; } },
+      { text: 'PDF (print to PDF)', icon: ICONS.pdf, action: () => { window.open(`${API}/api/chat/messages/${encodeURIComponent(m.id)}/export?format=pdf`, '_blank', 'noopener'); } },
+    ], null);
+  }
+
+  async function rate(index, rating, button) {
+    const m = state.messages[index];
+    const value = m.feedback === rating ? null : rating;
+    m.feedback = value;
+    updateMessage(index);
+    try {
+      await api(`/api/chat/messages/${encodeURIComponent(m.id)}/feedback`, { method: 'POST', body: { rating: value } });
+      if (value === 'down') askForComment(index);
+      else if (value === 'up') toast('Thanks for the feedback');
+    } catch (_) { toast('Could not save your feedback.'); }
+    void button;
+  }
+
+  function askForComment(index) {
+    const node = el.thread.querySelector(`.msg[data-index="${index}"] .msg-tools`);
+    if (!node || node.nextElementSibling?.classList.contains('feedback-box')) return;
+    node.insertAdjacentHTML('afterend', `<form class="feedback-box"><input type="text" maxlength="500" placeholder="What was wrong or missing? (optional)" aria-label="Feedback comment"><button type="submit" class="btn primary">Send</button></form>`);
+    const form = node.nextElementSibling;
+    const input = form.querySelector('input');
+    input.focus();
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const comment = input.value.trim();
+      form.remove();
+      if (!comment) return;
+      try {
+        await api(`/api/chat/messages/${encodeURIComponent(state.messages[index].id)}/feedback`, { method: 'POST', body: { rating: 'down', comment } });
+        toast('Thanks — your feedback was saved');
+      } catch (_) { toast('Could not save your feedback.'); }
+    });
+  }
+
+  function startEdit(index) {
+    if (state.busy) return;
+    const m = state.messages[index];
+    const node = el.thread.querySelector(`.msg[data-index="${index}"]`);
+    if (!node) return;
+    node.innerHTML = `<form class="edit-box"><textarea aria-label="Edit your question">${escapeHtml(m.content)}</textarea>
+      <div class="edit-actions"><button type="button" class="btn secondary" data-cancel>Cancel</button><button type="submit" class="btn primary">Send</button></div></form>`;
+    const form = node.querySelector('form');
+    const area = form.querySelector('textarea');
+    area.style.height = `${Math.min(area.scrollHeight + 4, 300)}px`;
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+    form.querySelector('[data-cancel]').addEventListener('click', () => updateMessage(index));
+    area.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); form.requestSubmit(); }
+      if (event.key === 'Escape') updateMessage(index);
+    });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const text = area.value.trim();
+      if (!text) return;
+      await resendFrom(index, text);
+    });
+  }
+
+  // Edit & resend / regenerate: everything from the question on is replaced.
+  async function resendFrom(userIndex, question) {
+    const m = state.messages[userIndex];
+    if (state.current && m && m.id) {
+      try {
+        await api(`/api/chat/sessions/${encodeURIComponent(state.current.session_id)}/truncate`, { method: 'POST', body: { message_id: m.id } });
+      } catch (error) {
+        if (error.status !== 404) { toast('Could not update the chat.'); return; }
+      }
+    }
+    state.messages = state.messages.slice(0, userIndex);
+    renderThread();
+    closePanel();
+    ask(question);
+  }
+
+  function regenerate(index) {
+    if (state.busy) return;
+    let userIndex = index - 1;
+    while (userIndex >= 0 && state.messages[userIndex].role !== 'user') userIndex -= 1;
+    if (userIndex < 0) return;
+    resendFrom(userIndex, state.messages[userIndex].content);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Asking
+  // ---------------------------------------------------------------------------
+
+  function autosize() {
+    el.input.style.height = 'auto';
+    el.input.style.height = `${Math.min(el.input.scrollHeight, 240)}px`;
+    el.send.disabled = state.busy || !el.input.value.trim();
+  }
+  el.input.addEventListener('input', autosize);
+  el.input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      el.composer.requestSubmit();
+    }
+  });
+  el.composer.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const question = el.input.value.trim();
+    if (!question || state.busy) return;
+    el.input.value = '';
+    autosize();
+    ask(question);
+  });
+
+  function fillInput(text) {
+    el.input.value = text;
+    autosize();
+    el.input.focus();
+    el.input.setSelectionRange(text.length, text.length);
+  }
+
+  function renderExamples() {
+    const examples = (state.config && state.config.example_questions) || [];
+    el.examples.innerHTML = examples.map((q) => `<button type="button" class="example" data-ask="${escapeHtml(q)}">${escapeHtml(q)}</button>`).join('');
+  }
+  el.examples.addEventListener('click', (event) => {
+    const b = event.target.closest('[data-ask]');
+    if (b) fillInput(b.dataset.ask);
+  });
+
+  const STAGE_TEXT = {
+    queued: 'Getting started',
+    understanding: 'Understanding your question',
+    retrieving: 'Searching statutes, case law, circulars and books',
+    reviewing: 'Researching the law',
+    preparing: 'Checking citations',
+    completed: 'Finishing up',
+  };
+
+  async function ask(question) {
+    if (state.busy) return;
+    state.busy = true;
+    autosize();
+
+    if (!state.current) {
+      state.current = { session_id: `c-${uuid()}`, title: question.length > 60 ? `${question.slice(0, 57)}…` : question, project_id: state.pendingProjectId };
+      history.replaceState(null, '', `#c=${encodeURIComponent(state.current.session_id)}`);
+    }
+    const session = state.current;
+    const userMsg = { role: 'user', content: question, created_at: new Date().toISOString() };
+    const pending = { role: 'assistant', pending: true, status: STAGE_TEXT.queued, stage: 0, draft: '' };
+    state.messages.push(userMsg, pending);
+    const userIndex = state.messages.length - 2;
+    const index = state.messages.length - 1;
+    setHasChat(true);
+    updateMessage(userIndex);
+    updateMessage(index);
+    scrollToBottom(true);
+
+    const requestId = `req-${uuid()}`;
+    let finalBody = null;
+    let streamError = null;
+    let draftFrame = 0;
+    const renderDraft = () => {
+      draftFrame = 0;
+      if (state.messages[index] !== pending) return;
+      updateMessage(index);
+      scrollToBottom(false);
+    };
+
+    try {
+      const res = await fetch(`${API}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify({
+          question,
+          session_id: session.session_id,
+          project_id: session.project_id || null,
+          requestId,
+          stream: true,
+          attachments: state.attachments.length ? state.attachments : undefined,
+        }),
+      });
+      state.attachments = [];
+      renderAttachments();
+      if (!res.ok || !res.body) throw new Error(`The server answered ${res.status}.`);
+      const contentType = res.headers.get('Content-Type') || '';
+      if (!contentType.includes('text/event-stream')) {
+        finalBody = await res.json();
+      } else {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let cut;
+          while ((cut = buffer.indexOf('\n\n')) !== -1) {
+            const chunk = buffer.slice(0, cut);
+            buffer = buffer.slice(cut + 2);
+            let event = 'message';
+            let data = '';
+            for (const line of chunk.split('\n')) {
+              if (line.startsWith('event:')) event = line.slice(6).trim();
+              else if (line.startsWith('data:')) data += line.slice(5).trim();
+            }
+            if (!data) continue;
+            let payload;
+            try { payload = JSON.parse(data); } catch (_) { continue; }
+            if (event === 'meta') {
+              if (payload.user_message) { userMsg.id = payload.user_message.message_id; userMsg.created_at = payload.user_message.created_at; }
+              if (!state.sessions.some((s) => s.session_id === session.session_id)) {
+                state.sessions.unshift({ session_id: session.session_id, title: session.title, project_id: session.project_id || null, last_message_at: new Date().toISOString() });
+                renderSidebar();
+              }
+            } else if (event === 'progress') {
+              pending.status = /^Researching the law ·/.test(payload.message || '') ? payload.message : (STAGE_TEXT[payload.stage] || payload.message || pending.status);
+              pending.stage = Math.max(pending.stage, Math.min(4, Number(payload.stageIndex) || 0));
+              if (!draftFrame) draftFrame = requestAnimationFrame(renderDraft);
+            } else if (event === 'delta') {
+              if (payload.reset) pending.draft = '';
+              else pending.draft += payload.text || '';
+              if (pending.draft) pending.status = 'Writing the answer';
+              if (!draftFrame) draftFrame = requestAnimationFrame(renderDraft);
+            } else if (event === 'final') {
+              finalBody = payload;
+            } else if (event === 'error') {
+              streamError = new Error(payload.error || 'The answer could not be completed.');
+              finalBody = null;
+            } else if (event === 'title') {
+              applyTitle(payload.session_id, payload.title);
+            }
+          }
+        }
+      }
+    } catch (error) {
+      streamError = error;
+    }
+    if (draftFrame) cancelAnimationFrame(draftFrame);
+
+    // The connection dropped before the answer arrived: the server still saves it, so wait
+    // for it to appear in the chat.
+    if (!finalBody && !streamError) streamError = new Error('The connection was interrupted.');
+    if (!finalBody && streamError && streamError.message !== 'The answer could not be completed.') {
+      pending.status = 'Still working — reconnecting…';
+      updateMessage(index);
+      finalBody = await waitForSavedAnswer(session.session_id, userMsg.id, requestId);
+    }
+
+    if (finalBody && typeof finalBody.answer === 'string') {
+      state.messages[index] = {
+        id: finalBody.message_id || null,
+        role: 'assistant',
+        content: finalBody.answer,
+        sources: finalBody.sources || [],
+        suggestions: finalBody.follow_up_questions || finalBody.suggestions || [],
+        noAnswer: finalBody.no_answer || null,
+        created_at: new Date().toISOString(),
+        justArrived: true,
+      };
+      if (finalBody.user_message_id) userMsg.id = finalBody.user_message_id;
+    } else {
+      state.messages[index] = { role: 'assistant', error: true, content: 'Sorry, something went wrong while researching this question. Please try again.' };
+    }
+    updateMessage(userIndex);
+    updateMessage(index);
+    state.messages[index].justArrived = false;
+    state.busy = false;
+    autosize();
+    scrollToBottom(false);
+    loadWorkspace();
+  }
+
+  async function waitForSavedAnswer(sessionId, userMessageId, requestId) {
+    const deadline = Date.now() + 4 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5000));
+      try {
+        const data = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`);
+        const messages = data.messages || [];
+        const answer = messages.find((m) => m.role === 'assistant' && m.metadata && m.metadata.request_id === requestId);
+        if (answer) {
+          if (answer.metadata.error) return null;
+          return {
+            answer: answer.content,
+            message_id: answer.message_id,
+            sources: answer.metadata.sources || [],
+            follow_up_questions: answer.metadata.suggestions || [],
+            no_answer: answer.metadata.no_answer || null,
+            user_message_id: userMessageId,
+          };
+        }
+      } catch (_) { /* keep waiting */ }
+    }
+    return null;
+  }
+
+  function applyTitle(sessionId, title) {
+    if (!title) return;
+    const s = state.sessions.find((x) => x.session_id === sessionId);
+    if (s) s.title = title;
+    if (state.current && state.current.session_id === sessionId) state.current.title = title;
+    renderSidebar();
+    renderChatTitle();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Source panel (beside the answer)
+  // ---------------------------------------------------------------------------
+
+  function bestPassage(source, claim) {
+    const passages = Array.isArray(source.passages) ? source.passages : [];
+    if (!passages.length) return { text: source.excerpt || '' };
+    if (!claim) return passages[0];
+    const words = new Set(claim.toLowerCase().match(/[a-z0-9]{4,}/g) || []);
+    let best = passages[0];
+    let bestScore = -1;
+    for (const p of passages) {
+      const tokens = new Set(String(p.text || p.excerpt || '').toLowerCase().match(/[a-z0-9]{4,}/g) || []);
+      let score = 0;
+      words.forEach((w) => { if (tokens.has(w)) score += 1; });
+      if (score > bestScore) { best = p; bestScore = score; }
+    }
+    return best;
+  }
+
+  function sourceUrl(source, claim, embed) {
+    const theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    const passage = bestPassage(source, claim);
+    const passageText = String(passage.text || passage.excerpt || source.excerpt || '');
+    if (source.is_book) {
+      const params = new URLSearchParams({ file: source.file_name || source.filename || '', page: String(source.page_number || source.page_no || 1) });
+      if (passageText) params.set('q', passageText.slice(0, 700));
+      if (embed) params.set('embed', '1');
+      return `${API}/api/book-view?${params.toString()}`;
+    }
+    const params = new URLSearchParams();
+    params.set('sourceTable', source.source_table || '');
+    params.set('recordId', source.record_id == null ? '' : String(source.record_id));
+    const ids = (source.passages || []).map((p) => p.embedding_id).filter(Boolean);
+    if (ids.length) params.set('ids', ids.join(','));
+    if (passageText) params.set('highlight', passageText.slice(0, 600));
+    if (claim) params.set('claim', claim.slice(0, 320));
+    if (source.title) params.set('title', String(source.title).slice(0, 200));
+    params.set('theme', theme);
+    if (embed) params.set('embed', '1');
+    return `${API}/api/citation?${params.toString()}`;
+  }
+
+  function openPanel(msgIndex, number, claim, trigger) {
+    const m = state.messages[msgIndex];
+    if (!m || !m.sources) return;
+    const source = m.sources.find((s) => s.number === number);
+    if (!source) return;
+    state.panel = { msgIndex, number, claim };
+    el.thread.querySelectorAll('.cite.active, .source-item.active').forEach((b) => b.classList.remove('active'));
+    const msgNode = el.thread.querySelector(`.msg[data-index="${msgIndex}"]`);
+    if (msgNode) {
+      msgNode.querySelectorAll(`.cite[data-n="${number}"], .source-item[data-source="${number}"]`).forEach((b) => b.classList.add('active'));
+    }
+    el.panelNum.textContent = String(number);
+    el.panelType.textContent = source.is_book ? `Book${source.page_label || source.page_number ? ` · p. ${source.page_label || source.page_number}` : ''}` : (source.type_label || 'Source');
+    el.panelTitle.textContent = source.title || 'Source';
+    el.panelClaim.hidden = !claim;
+    el.panelClaim.innerHTML = claim ? `<b>Cited for</b>${escapeHtml(claim)}` : '';
+    el.panelOpenTab.href = sourceUrl(source, claim, false);
+    el.panelLoading.hidden = false;
+    el.panelFrame.src = sourceUrl(source, claim, true);
+    el.panel.hidden = false;
+    document.documentElement.classList.add('panel-open');
+    const ordered = m.sources.map((s) => s.number);
+    const pos = ordered.indexOf(number);
+    el.panelPrev.disabled = pos <= 0;
+    el.panelNext.disabled = pos >= ordered.length - 1;
+    el.panel._trigger = trigger || null;
+  }
+  el.panelFrame.addEventListener('load', () => { el.panelLoading.hidden = true; });
+  function closePanel() {
+    if (el.panel.hidden) return;
+    el.panel.hidden = true;
+    el.panelFrame.src = 'about:blank';
+    document.documentElement.classList.remove('panel-open');
+    el.thread.querySelectorAll('.cite.active, .source-item.active').forEach((b) => b.classList.remove('active'));
+    const trigger = el.panel._trigger;
+    state.panel = null;
+    if (trigger && document.body.contains(trigger)) trigger.focus();
+  }
+  function stepPanel(delta) {
+    if (!state.panel) return;
+    const m = state.messages[state.panel.msgIndex];
+    const ordered = m.sources.map((s) => s.number);
+    const next = ordered[ordered.indexOf(state.panel.number) + delta];
+    if (next) openPanel(state.panel.msgIndex, next, '', el.panel._trigger);
+  }
+  function reloadPanelTheme() {
+    if (!state.panel) return;
+    openPanel(state.panel.msgIndex, state.panel.number, state.panel.claim, el.panel._trigger);
+  }
+  el.panelClose.addEventListener('click', closePanel);
+  el.panelPrev.addEventListener('click', () => stepPanel(-1));
+  el.panelNext.addEventListener('click', () => stepPanel(1));
+
+  // ---------------------------------------------------------------------------
+  // Attachments (off unless the server enables them)
+  // ---------------------------------------------------------------------------
+
+  function renderAttachments() {
+    el.attachmentPreview.hidden = !state.attachments.length;
+    el.attachmentPreview.innerHTML = state.attachments.map((a, i) => `<span class="attachment-chip">${escapeHtml(a.name || a.fileName || 'File')}<button type="button" data-remove="${i}" aria-label="Remove">×</button></span>`).join('');
+  }
+  el.attachmentPreview.addEventListener('click', (event) => {
+    const b = event.target.closest('[data-remove]');
+    if (!b) return;
+    state.attachments.splice(Number(b.dataset.remove), 1);
+    renderAttachments();
+  });
+  el.uploadBtn.addEventListener('click', () => el.fileUpload.click());
+  el.fileUpload.addEventListener('change', async () => {
+    const files = [...el.fileUpload.files];
+    el.fileUpload.value = '';
+    if (!files.length) return;
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    try {
+      toast('Reading the file…');
+      const res = await fetch(`${API}/api/attachments/upload`, { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Upload failed');
+      state.attachments.push(...(data.attachments || data.files || []));
+      renderAttachments();
+    } catch (error) { toast(error.message); }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Keyboard, routing, start-up
+  // ---------------------------------------------------------------------------
+
+  document.addEventListener('keydown', (event) => {
+    const mod = event.ctrlKey || event.metaKey;
+    if (event.key === 'Escape') {
+      if (!el.menu.hidden) { closeMenu(); return; }
+      if (!el.panel.hidden) { closePanel(); return; }
+      if (isMobile() && document.documentElement.classList.contains('sidebar-open')) toggleSidebar(false);
+    }
+    if (mod && event.shiftKey && (event.key === 'O' || event.key === 'o')) { event.preventDefault(); newChat(); }
+    if (mod && !event.shiftKey && (event.key === 'b' || event.key === 'B')) { event.preventDefault(); toggleSidebar(); }
+  });
+
+  function chatIdFromHash() {
+    const m = location.hash.match(/^#c=([^&]+)/);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+  window.addEventListener('hashchange', () => {
+    const id = chatIdFromHash();
+    if (id && (!state.current || state.current.session_id !== id)) openChat(id);
+  });
+
+  // Other people's chats appear without a reload.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !state.busy) loadWorkspace(); });
+  setInterval(() => { if (!document.hidden && !state.busy) loadWorkspace(); }, 60000);
+
+  async function start() {
+    try {
+      state.config = await api('/api/app-config');
+    } catch (_) {
+      state.config = { attachments_enabled: false, example_questions: [] };
+    }
+    el.uploadBtn.hidden = !state.config.attachments_enabled;
+    renderExamples();
+    await loadWorkspace();
+    const id = chatIdFromHash();
+    if (id) await openChat(id);
+    else setHasChat(false);
+    autosize();
+    if (!isMobile()) el.input.focus();
+  }
+  start();
+})();

@@ -184,6 +184,13 @@ function recordStartFailure(runId, trigger, message) {
   }
 }
 
+// Called after a sync run that added or changed records (the answer cache and the catalogue
+// of titles and dates are refreshed from here).
+const syncCompletedListeners = [];
+function onSyncCompleted(listener) {
+  syncCompletedListeners.push(listener);
+}
+
 function startSync({ trigger = 'manual', reverify = false } = {}) {
   if (isRunning()) {
     return { started: false, reason: 'already_running' };
@@ -220,6 +227,11 @@ function startSync({ trigger = 'manual', reverify = false } = {}) {
     // 0 = completed, 3 = completed with per-record errors, 2 = another run held the lock.
     if (code === 0 || code === 3 || code === 2) {
       console.log(`[DB Sync] Run ${runId} (${trigger}) exited with code ${code}.`);
+      if (code !== 2) {
+        for (const listener of syncCompletedListeners) {
+          Promise.resolve().then(() => listener({ runId, trigger })).catch((err) => console.error('[DB Sync] After-sync step failed:', err.message));
+        }
+      }
       return;
     }
     console.error(`[DB Sync] Run ${runId} (${trigger}) ended abnormally (code=${code}, signal=${signal}). ${stderrTail}`);
@@ -314,6 +326,7 @@ function stopDbSyncScheduler() {
 }
 
 module.exports = {
+  onSyncCompleted,
   startSync,
   getStatus,
   startDbSyncScheduler,

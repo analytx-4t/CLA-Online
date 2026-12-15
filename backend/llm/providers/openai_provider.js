@@ -98,6 +98,7 @@ class OpenAIProvider extends BaseLLMProvider {
       metadata = {},
       traceId,
       requestContext,
+      onTextDelta,
     } = request;
 
     const model = modelOverride || this.model;
@@ -119,6 +120,7 @@ class OpenAIProvider extends BaseLLMProvider {
         metadata,
         traceId,
         requestContext,
+        onTextDelta,
       });
     } catch (error) {
       if (error?.status === 401) {

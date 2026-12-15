@@ -36,6 +36,7 @@ const { formatContextPassage } = require('./citations');
 
 const TOOL_DB = 'Pinecone_Vector_Store_DB';
 const TOOL_BOOKS = 'Pinecone_Vector_Store_DB1';
+const TOOL_CATALOGUE = 'CLA_Catalogue';
 
 // Content types the prompt names (A2), mapped to the tables of the cla-online-db index.
 // The index has no separate notice table: notices are filed with notifications and circulars.
@@ -114,6 +115,33 @@ const TOOLS = [
     },
     strict: true,
   },
+  {
+    type: 'function',
+    name: TOOL_CATALOGUE,
+    description:
+      'The complete index of the CLAOnline collection (every article, notification, circular, case and expert query, '
+      + 'and the CLA books), filtered by author, by date range or by words in the title. Use it whenever the question needs '
+      + 'a COMPLETE list rather than the most similar passages: "all amendments / notifications / circulars issued in '
+      + 'December 2026", "what articles or books by Dr. X are in the database", "how many ...". Returns the total count, '
+      + 'the matching entries and, for up to 40 of them, their opening passage numbered [Source N].',
+    parameters: {
+      type: 'object',
+      properties: {
+        content_types: {
+          type: 'array',
+          items: { type: 'string', enum: ['Article', 'Notification', 'Circular', 'Caselaws', 'Query', 'Book'] },
+          description: 'Kinds of record to list; empty for all kinds.',
+        },
+        author: { type: ['string', 'null'], description: 'Author name, e.g. "K R Chandratre", or null.' },
+        date_from: { type: ['string', 'null'], description: 'Earliest date, YYYY-MM-DD, or null.' },
+        date_to: { type: ['string', 'null'], description: 'Latest date, YYYY-MM-DD, or null.' },
+        title_contains: { type: ['string', 'null'], description: 'Words that must all appear in the title, or null.' },
+      },
+      required: ['content_types', 'author', 'date_from', 'date_to', 'title_contains'],
+      additionalProperties: false,
+    },
+    strict: true,
+  },
 ];
 
 let promptCache = null;
@@ -147,13 +175,20 @@ RUNTIME NOTES FOR THIS DEPLOYMENT
 ════════════════════════════════════════
 These notes explain how your tools and the chat interface work. They do not change Parts A to D.
 
-R1. Tools. ${TOOL_DB} is Tool 1 and ${TOOL_BOOKS} is Tool 2. Each call runs one search; to run independent searches in parallel, make several tool calls in the same turn. For Tool 1, set content_type to the table you want. The first message already contains a first search pass over both tools for the question, so spend your searches on what that pass lacks: the definitions clause, the subordinate law, the replacing or consolidating instrument, later amendments, the remaining sub-paragraphs of an entry you rely on, a dedicated regulator rule, an appellate or larger-bench decision. You have about ${maxSearches} searches over ${maxRounds} turns. When they are spent you will be asked to write the answer.
+R1. Tools. ${TOOL_DB} is Tool 1 and ${TOOL_BOOKS} is Tool 2; ${TOOL_CATALOGUE} lists the whole collection by author, date or title (see R4A). Each call runs one search; to run independent searches in parallel, make several tool calls in the same turn. For Tool 1, set content_type to the table you want. The first message already contains a first search pass over both tools for the question, so spend your searches on what that pass lacks: the definitions clause, the subordinate law, the replacing or consolidating instrument, later amendments, the remaining sub-paragraphs of an entry you rely on, a dedicated regulator rule, an appellate or larger-bench decision. You have about ${maxSearches} searches over ${maxRounds} turns. When they are spent you will be asked to write the answer.
 
 R2. Passages. Every passage you receive, in the first message or from a tool, is labelled "[Source N]" with its type and title and, where known, an "Authority:" line (its weight) and a "Currency:" line (whether it is current law). Numbers are unique for the whole conversation. These numbered passages are the material retrieved in this conversation (A1). Use the Currency line in Step 6.
 
-R3. Citing. End every sentence or list item that states law taken from a passage with that passage's number in square brackets, for example "... by special resolution [3]." Cite only the passage that states the point; where two do, write [3][7]. Never invent a number and never cite a passage you were not given. In the Sources section (Part C item 9), write one entry per line with its pinpoint, date and tag, and end the entry with its number, for example "- Companies Act, 2013, section 68(2) [Statute] [3]".
+R3. Citing. End every sentence or list item that states law taken from a passage with that passage's number in square brackets, for example "... by special resolution [3]." Cite only the passage that states the point; where two do, write [3][7]. Never invent a number and never cite a passage you were not given. Cite pinpoint: name the provision itself in the sentence (section, sub-section, rule, regulation, paragraph) rather than the Act as a whole. Do NOT write a Sources section, a list of authorities or a bibliography: the chat shows the numbered sources, each with its pinpoint, under the answer, so any list in the answer only repeats them. A book is a publication by its author: refer to it as "Dr. K R Chandratre, <title>" (the passage header gives the author), never by its file name.
 
-R4. Format. The chat renders Markdown. Begin with the line "**Position:** <position>" and then "**Short answer:** <the answer>" on the same line as its label. Give each later item of Part C a "### " heading (for example "### Assumptions and pivot facts", "### Route map", "### Step-by-step analysis", "### Parallel regimes and other requirements", "### Consequences of breach", "### Conflicts, currency and what changed", "### Sources") and leave out any item that the question does not raise. A LOOKUP question takes the shorter LOOKUP format, still with "### Sources". Put grids in Markdown tables. Do not use "#" or "##" headings.
+R4. Format (this replaces the order of items in Part C; the content of each item is unchanged). Do NOT write a "Position" line and do NOT write a "Route map": they add nothing to the analysis. Write, in this order:
+  "## Summary": the short answer in one to three sentences; the first sentence answers the question directly with the key condition.
+  "## Analysis": the step-by-step analysis (Part C items 5 to 8), with a "### " sub-heading per issue (for example "### Governing provision", "### Parallel regimes and other requirements", "### Consequences of breach", "### Conflicts, currency and what changed"); leave out any item the question does not raise. Where two or more routes matter, deal with each route inside the analysis.
+  "## Assumptions": only when the answer depends on facts the question does not give: each assumption with the outcome for each branch, in a few lines.
+  Then the "Please note" line if A7 allows it.
+Make each point once. Do not restate in the Analysis what the Summary already says, beyond naming the conclusion an issue leads to, and do not repeat a rule, condition or citation in a later section. A LOOKUP question takes "## Summary" and a short "## Analysis" only. Put grids in Markdown tables. Do not use "#" headings.
+
+R4A. Complete lists. When the question asks for everything of a kind (all amendments, notifications or circulars of a period, every work of an author, how many ...), use ${TOOL_CATALOGUE} and cover EVERY entry it returns that answers the question, grouped sensibly (by regulator, by type, by year), with the total count. Never present a partial list as complete; if the list is long, give every title in a compact list and the detail for the most significant ones. When the first message contains a "CATALOGUE" block, that block is the complete list: work from it.
 
 R5. Close with the line "This is legal research, not legal advice." Then, on a new line, write ---SUGGESTIONS--- followed by three follow-up questions the user might ask next, one per line.
 
@@ -228,10 +263,23 @@ function parseArguments(raw) {
 function toSearchRequest(call) {
   const name = call?.name;
   const args = parseArguments(call?.arguments);
+  if (name === TOOL_CATALOGUE) {
+    const kinds = { Article: 'Articles', Notification: 'Notifications', Circular: 'Circular', Caselaws: 'CaseLaws', Query: 'Query', Book: 'Book' };
+    const tables = (Array.isArray(args.content_types) ? args.content_types : []).map((t) => kinds[t] || t).filter(Boolean);
+    const params = { tables, limit: 200 };
+    for (const key of ['author', 'date_from', 'date_to', 'title_contains']) {
+      if (args[key] && String(args[key]).trim()) params[key] = String(args[key]).trim().slice(0, 120);
+    }
+    if (!params.author && !params.date_from && !params.date_to && !params.title_contains && !tables.includes('Book')) {
+      return { error: 'Give at least an author, a date range or title words (or content_types ["Book"] for the books).' };
+    }
+    const label = [params.author, params.date_from && `${params.date_from}..${params.date_to || ''}`, params.title_contains, tables.join('/')].filter(Boolean).join(' ');
+    return { request: { tool: 'catalogue', params, label }, label: `catalogue: ${label}` };
+  }
   const query = String(args.query || '').replace(/\s+/g, ' ').trim().slice(0, MAX_QUERY_CHARS);
   if (!query) return { error: 'The search needs a non-empty "query".' };
   if (name === TOOL_BOOKS) return { request: { tool: 'books', query, top_k: RESULTS_PER_SEARCH }, label: `books: ${query}` };
-  if (name !== TOOL_DB) return { error: `Unknown tool "${name}". Use ${TOOL_DB} or ${TOOL_BOOKS}.` };
+  if (name !== TOOL_DB) return { error: `Unknown tool "${name}". Use ${TOOL_DB}, ${TOOL_BOOKS} or ${TOOL_CATALOGUE}.` };
   const contentType = CONTENT_TYPES.find((t) => t.toLowerCase() === String(args.content_type || 'All').trim().toLowerCase()) || 'All';
   return {
     request: { tool: 'db', query, tables: CONTENT_TYPE_TABLES[contentType], top_k: RESULTS_PER_SEARCH },
@@ -282,7 +330,7 @@ function describeExpansion(expansion = {}) {
   return lines.join('\n');
 }
 
-function buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext }) {
+function buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing }) {
   const parts = [`QUESTION:\n${question}`];
   if (standaloneQuestion && standaloneQuestion.trim() !== String(question || '').trim()) {
     parts.push(`THE QUESTION READ WITH THE EARLIER CONVERSATION:\n${standaloneQuestion}`);
@@ -290,6 +338,9 @@ function buildOpeningMessage({ question, standaloneQuestion, expansion, openingP
   const analysis = describeExpansion(expansion);
   if (analysis) {
     parts.push(`QUERY ANALYSIS (from the Query Expansion Agent; a lead for what to search, never a source of law):\n${analysis}`);
+  }
+  if (catalogueListing) {
+    parts.push(`${catalogueListing}\n\nThis listing is complete for what the question asks (see R4A). The opening passages of the listed entries are in the first search pass below, numbered as sources.`);
   }
   parts.push(openingPlaced.length
     ? `FIRST SEARCH PASS (both tools, ranked by authority and currency):\n\n${toolResultText(openingPlaced, { registerFull: false })}`
@@ -346,8 +397,10 @@ async function runReasoningAgent({
   initialPassages = [],
   history = [],
   attachmentContext = '',
+  catalogueListing = '',
   search,
   generate = defaultGenerate,
+  onTextDelta = null,
   requestContext,
   limits = {},
   onProgress = () => {},
@@ -376,7 +429,7 @@ async function runReasoningAgent({
   }
   input.push({
     role: 'user',
-    content: buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext }),
+    content: buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing }),
   });
 
   const trace = {
@@ -415,6 +468,9 @@ async function runReasoningAgent({
       reasoningEffort,
       maxTokens: maxOutputTokens,
       requestContext,
+      // The answer is streamed to the reader as it is written. A turn that ends in tool calls
+      // instead of an answer is discarded by the caller (onTextDelta(null) resets the stream).
+      onTextDelta: onTextDelta || undefined,
     }), callBudget, 'Reasoning Agent model call');
 
     trace.rounds += 1;
@@ -427,6 +483,7 @@ async function runReasoningAgent({
     const content = String(response?.content || '').trim();
 
     if (toolCalls.length && !finalTurn) {
+      if (onTextDelta && content) onTextDelta(null);
       // The model's own output items go back in unchanged: the encrypted reasoning items carry
       // its reasoning into the next turn, and each function call must precede its output.
       if (Array.isArray(response.outputItems) && response.outputItems.length) {
@@ -469,12 +526,13 @@ async function runReasoningAgent({
             const placed = register.add(results);
             trace.searches.push({ query: item.label, results: results.length, newPassages: placed.filter((p) => p.isNew).length });
             text = toolResultText(placed, { registerFull: register.full });
+            if (results.listing) text = `${results.listing}\n\nOPENING PASSAGES OF THE LISTED ENTRIES:\n\n${text}`;
           }
         }
         input.push({ type: 'function_call_output', call_id: item.call.callId, output: text });
       }
 
-      onProgress(`Reasoning: ${trace.searches.length} searches, ${register.list.length} passages reviewed`);
+      onProgress(`Researching the law · ${trace.searches.length} searches · ${register.list.length} passages read`);
       continue;
     }
 
@@ -520,6 +578,7 @@ function splitAtSources(answer) {
 module.exports = {
   TOOL_DB,
   TOOL_BOOKS,
+  TOOL_CATALOGUE,
   TOOLS,
   CONTENT_TYPE_TABLES,
   MAX_PASSAGES,

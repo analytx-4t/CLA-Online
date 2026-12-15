@@ -74,7 +74,7 @@ test('a shortened answer is accepted only if it adds nothing', async () => {
   assert.match(rejectionReason(LONG, SHORT.replace('two limbs', 'two limbs under Regulation 4')), /added provision 4/);
   assert.match(rejectionReason(LONG, SHORT.replace('two limbs', 'two limbs within 30 days')), /added figure 30 day/);
   assert.match(rejectionReason(LONG, SHORT.replace('[Source 1]. ', '[Source 7]. ')), /new citation marker/);
-  assert.match(rejectionReason(LONG, SHORT.replace('## Conclusion', 'Conclusion')), /heading lost/);
+  assert.match(rejectionReason(LONG, SHORT.replace('## Analysis', 'Analysis')), /heading lost/);
   assert.strictEqual(rejectionReason(LONG, LONG), 'not shorter');
 
   const used = await condenseIfLong({ answer: LONG, question: 'Who is an insider?', generate: async () => ({ content: SHORT }) });

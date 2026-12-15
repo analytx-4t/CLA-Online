@@ -385,6 +385,7 @@ async function executeResponseDirect({
   metadata = {},
   traceId,
   requestContext,
+  onTextDelta,
 }) {
   if (provider !== 'openai') {
     throw new Error(`The Responses API is used for OpenAI models only (got provider "${provider}").`);
@@ -438,15 +439,17 @@ async function executeResponseDirect({
               max_output_tokens: maxOutputTokens,
               store: false,
             };
+            const streaming = typeof onTextDelta === 'function';
+            const finish = (result) => (streaming ? consumeResponseStream(result, onTextDelta) : result);
             return routeCall(
-              () => portkey.responses.create(
-                { model: portkeyModel, ...body },
+              async () => finish(await portkey.responses.create(
+                { model: portkeyModel, ...body, ...(streaming ? { stream: true } : {}) },
                 {
                   ...(requestContextTraceId ? { traceId: requestContextTraceId } : {}),
                   metadata: buildPortkeyMetadata(requestContextMetadata),
                 }
-              ),
-              () => getDirectClient(provider).responses.create({ model, ...body })
+              )),
+              async () => finish(await getDirectClient(provider).responses.create({ model, ...body, ...(streaming ? { stream: true } : {}) }))
             );
           },
         },
@@ -485,6 +488,30 @@ async function executeResponseDirect({
       return response;
     }
   );
+}
+
+/**
+ * Reads a streamed Responses API call: each piece of answer text goes to onTextDelta as it
+ * arrives, and the finished response object (the same one a non-streamed call returns) is
+ * returned at the end.
+ */
+async function consumeResponseStream(stream, onTextDelta) {
+  let finalResponse = null;
+  for await (const event of stream) {
+    const type = event && event.type;
+    if (type === 'response.output_text.delta' && typeof event.delta === 'string') {
+      try { onTextDelta(event.delta); } catch { /* a reader that went away never fails the call */ }
+    } else if (type === 'response.completed' || type === 'response.incomplete') {
+      finalResponse = event.response;
+    } else if (type === 'response.failed' || type === 'error') {
+      const message = event?.response?.error?.message || event?.message || 'streamed response failed';
+      const error = new Error(message);
+      error.status = event?.response?.error?.code === 'rate_limit_exceeded' ? 429 : undefined;
+      throw error;
+    }
+  }
+  if (!finalResponse) throw new Error('The streamed response ended without a final result.');
+  return finalResponse;
 }
 
 async function createFallbackChatCompletion({

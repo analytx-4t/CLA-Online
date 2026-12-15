@@ -18,7 +18,7 @@ const TARGET_SHARE = 0.8;        // what each shortening pass aims for, as a sha
 const MAX_ATTEMPTS = 2;
 const MIN_KEPT_SHARE = 0.45;     // a "shortened" answer under this share of the draft has lost substance
 const CONDENSER_MAX_TOKENS = 2200;
-const MAIN_HEADINGS = ['## Overview', '## Analysis', '## Conclusion'];
+const MAIN_HEADINGS = ['## Summary', '## Analysis'];
 
 // Two questions in one ("What is X and what are the restrictions on it?"), or a request for a
 // procedure. A follow-up that merely opens with "And who ..." is still a single question.
@@ -53,13 +53,13 @@ function condenserPrompt(target, currentWords) {
 
 The answer below is ${currentWords} words. Rewrite it in at most ${target} words: about ${Math.max(20, currentWords - target)} words have to go. Cutting one sentence is not enough.
 Cut in this order until you are under the limit:
-1. Sentences in the Conclusion that repeat the Analysis: the Conclusion is one or two sentences.
-2. The second statement of anything said twice, including an Analysis sentence that repeats the Overview.
+1. Sentences in the Analysis that repeat the Summary.
+2. The second statement of anything said twice.
 3. Explanatory notes, background, rationale and anything the question did not ask for.
 4. Long enumerations: say what kinds of item the list holds and name only the items the question turns on.
 Keep:
-- The three headings exactly as written: "## Overview", "## Analysis", "## Conclusion". Keep a "### " sub-heading only if text remains under it.
-- The first sentence of the Overview as it is.
+- The "## " headings exactly as written ("## Summary", "## Analysis" and, if present, "## Assumptions"). Keep a "### " sub-heading only if text remains under it.
+- The first sentence of the Summary as it is.
 - Each statutory definition with its provision number, and for each defined term the statement that certain persons or things are deemed to fall within it (you may shorten the list of them, not drop the point).
 - Citation markers ([Source 3], [3]) exactly as written on every sentence that states law. Do not invent or renumber a marker.
 - ==highlight== marks and the closing line about legal research.

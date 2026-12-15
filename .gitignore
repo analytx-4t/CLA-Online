@@ -117,3 +117,7 @@ scratch/
 
 # Book PDFs are served from this folder on the server; copied there at deploy time, not kept in git
 books/*.pdf
+
+# Built on each server (book page text, CLA API catalogue)
+embedding/book_text_cache.json
+embedding/cla_catalogue.json

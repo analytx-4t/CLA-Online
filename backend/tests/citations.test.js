@@ -50,7 +50,9 @@ const results = [
 test('context block numbers each chunk and leaves out the stored header', () => {
   const block = buildContextBlock(results);
   assert.match(block, /^\[Source 1\] \| Type: Article \| Title: "Company incorporation in 24 hours in India"/);
-  assert.match(block, /\[Source 2\] \| Type: Legislation \| Title: "Companies \(Incorporation\) Rules, 2014"/);
+  // A legislation chunk that opens a numbered provision is titled with it (pinpoint citation).
+  assert.match(block, /\[Source 2\] \| Type: Legislation \| Title: "Companies \(Incorporation\) Rules, 2014, Rule 17"/);
+  assert.match(block, /\[Source 3\] \| Type: Legislation \| Title: "Companies \(Incorporation\) Rules, 2014"/);
   assert.match(block, /\[Source 4\] \| Type: Case law \| Title: "Dmitry Rosnin v\. Registrar of Companies \[2013\] 112 CLA 107 \(Bom\.\)"/);
   assert.ok(!block.includes('[Legislation | Title:'), 'stored chunk header must not be repeated');
 });
@@ -72,17 +74,18 @@ test('only cited sources are listed, ranked by relevance, and markers are renumb
   const { answer, sources } = finalizeAnswer(draft, results);
 
   // Sources 1 (article) and 5 (book) were retrieved but never cited: they are not listed.
-  assert.equal(sources.length, 2);
-  assert.deepEqual(sources.map((s) => s.number), [1, 2]);
-  // The case has the higher relevance score, so it is source 1; both rule chunks are one source.
+  assert.equal(sources.length, 3);
+  assert.deepEqual(sources.map((s) => s.number), [1, 2, 3]);
+  // The case has the higher relevance score, so it is source 1. The rule chunks are cited
+  // pinpoint: Rule 17 is its own source, the unnumbered chunk stays with the Rules.
   assert.equal(sources[0].title, 'Dmitry Rosnin v. Registrar of Companies [2013] 112 CLA 107 (Bom.)');
-  assert.equal(sources[1].title, 'Companies (Incorporation) Rules, 2014');
-  assert.deepEqual(sources[1].passages.map((p) => p.embedding_id).sort(), ['Legislation|79|130', 'Legislation|79|33']);
+  assert.equal(sources[1].title, 'Companies (Incorporation) Rules, 2014, Rule 17');
+  assert.equal(sources[2].title, 'Companies (Incorporation) Rules, 2014');
   assert.equal(sources[1].type_label, 'Legislation');
 
   assert.match(answer, /Form DIR\.12 \[2\]\./);
   assert.match(answer, /private limited company \[1\]\./);
-  assert.match(answer, /\(SPICe\) \[2\]\./, 'two chunks of one document collapse to one marker');
+  assert.match(answer, /\(SPICe\) \[2\]\[3\]\./);
   assert.ok(!/\[Source/i.test(answer), 'no raw [Source N] placeholder is left');
 
   // Two heading levels.

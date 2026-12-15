@@ -161,7 +161,7 @@ const PAGE_STYLES = `
     .meta-value { font-size:0.9rem; font-weight:600; overflow-wrap:anywhere; }
     .cite-banner { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; padding:14px 40px; background:var(--cite-bg); border-bottom:1px solid var(--border); font-size:0.92rem; font-weight:600; }
     .cite-banner.muted { background:var(--primary-soft); font-weight:500; }
-    .content-body { padding:30px 40px 40px; font-family:'Lora', Georgia, serif; font-size:1.07rem; line-height:1.8; }
+    .content-body { padding:30px 40px 40px; font-family:'Times New Roman', Times, serif; font-size:1.12rem; line-height:1.75; }
     .content-body p { margin-bottom:1.05em; overflow-wrap:anywhere; }
     .content-body p.doc-heading { font-family:'Inter', system-ui, sans-serif; font-weight:700; font-size:0.98rem; margin-top:1.5em; }
     .page-label { font:700 0.74rem 'Inter', system-ui, sans-serif; text-transform:uppercase; letter-spacing:0.08em; color:var(--muted); border-top:1px solid var(--border); padding-top:14px; margin:26px 0 14px; }
@@ -173,6 +173,19 @@ const PAGE_STYLES = `
     .footer-actions { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:18px 40px; background:var(--bg); border-top:1px solid var(--border); font-size:0.8rem; color:var(--muted); }
     @media (max-width:640px) { .top-nav { padding:0 16px; } .header-bar, .meta-grid, .cite-banner, .content-body, .doc-note, .footer-actions { padding-left:20px; padding-right:20px; } .passage.cited { margin-left:-12px; } .document-title { font-size:1.35rem; } }
     @media print { .top-nav, .footer-actions, .cite-banner .btn { display:none; } .document-card { border:none; } }
+    /* Embedded beside the answer (the chat's source panel): no page chrome. */
+    body.embed { background:var(--surface); font-family:'Times New Roman', Times, serif; }
+    body.embed .top-nav, body.embed .footer-actions { display:none; }
+    body.embed .main-container { margin:0; padding:0; max-width:none; }
+    body.embed .document-card { border:none; border-radius:0; }
+    body.embed .header-bar { padding:18px 22px 14px; }
+    body.embed .document-title { font-size:1.25rem; font-weight:700; font-family:'Times New Roman', Times, serif; }
+    body.embed .badge { margin-bottom:8px; }
+    body.embed .meta-grid { padding:12px 22px; gap:10px 18px; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); }
+    body.embed .cite-banner { padding:10px 22px; font-size:0.85rem; position:sticky; top:0; z-index:2; }
+    body.embed .content-body { padding:18px 22px 30px; font-size:1.05rem; }
+    body.embed .passage.cited { margin-left:-12px; }
+    body.embed .doc-note { padding:12px 22px; }
 `;
 
 const PAGE_SCRIPT = `
@@ -219,7 +232,7 @@ const PAGE_SCRIPT = `
     })();
 `;
 
-function pageShell({ title, theme, body, typeLabel }) {
+function pageShell({ title, theme, body, typeLabel, embed = false }) {
   const isDark = theme === 'dark';
   return `<!DOCTYPE html>
 <html lang="en">
@@ -233,7 +246,7 @@ function pageShell({ title, theme, body, typeLabel }) {
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Lora:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
   <style>${PAGE_STYLES}</style>
 </head>
-<body class="${isDark ? 'dark-theme' : 'light-theme'}">
+<body class="${isDark ? 'dark-theme' : 'light-theme'}${embed ? ' embed' : ''}">
   <header class="top-nav">
     <div class="nav-brand">
       <img src="/assets/Images/logo.png" alt="CLA Corporate Law Adviser">
@@ -306,7 +319,6 @@ function renderCitationPage(details, options = {}) {
     metaItem(isBook ? 'Topic' : 'Section', sections),
     metaItem('Subject', !isBook && doc.subject && doc.subject !== doc.title ? collapse(doc.subject) : null),
     metaItem('Date', !isLegislation && !isBook ? formatDate(doc.doc_date) : null),
-    metaItem('Reference file', doc.file_name),
   ].join('');
 
   let banner;
@@ -327,10 +339,7 @@ function renderCitationPage(details, options = {}) {
     const pages = [...new Set(chunks.map((c) => c.page).filter(Boolean))];
     const range = pages.length > 1 ? `pages ${pages[0]}–${pages[pages.length - 1]}` : `page ${pages[0] || doc.page_number}`;
     note = `<div class="doc-note">Showing ${escapeHTML(range)} of this book. ` +
-      (options.pdfUrl
-        ? `<a class="btn" href="${escapeHTML(options.pdfUrl)}" target="_blank" rel="noopener" style="margin-left:8px;">Open the book PDF at page ${escapeHTML(doc.page_number)}</a>`
-        : 'The PDF edition of this book is not available at the moment, so the page text is shown here.') +
-      '</div>';
+      'Only the pages around the cited passage are shown.</div>';
   } else if (details.complete === false) {
     note = '<div class="doc-note">This is a very long document, so the part around the cited passage is shown.</div>';
   }
@@ -345,14 +354,14 @@ function renderCitationPage(details, options = {}) {
       <div class="content-body">${content}</div>
       ${note}`;
 
-  return pageShell({ title, theme: options.theme, body, typeLabel });
+  return pageShell({ title, theme: options.theme, body, typeLabel, embed: options.embed });
 }
 
 /**
  * Shown when the source can no longer be loaded. The reader still gets the passage the
  * answer cited, which the chat passes along with the link.
  */
-function renderCitationNotFound({ theme, sourceTable, highlightText, title }) {
+function renderCitationNotFound({ theme, sourceTable, highlightText, title, embed = false }) {
   const passage = collapse(highlightText);
   const body = `      <div class="header-bar">
         <span class="badge">${escapeHTML(sourceTypeLabel(sourceTable, /book/i.test(String(sourceTable || ''))))}</span>
@@ -360,7 +369,7 @@ function renderCitationNotFound({ theme, sourceTable, highlightText, title }) {
       </div>
       <div class="cite-banner muted"><span>The full text of this source could not be loaded just now.${passage ? ' The passage cited in the answer is shown below.' : ' Please try again in a moment.'}</span></div>
       <div class="content-body">${passage ? `<section class="passage cited" id="cited-focus"><span class="cited-label">Passage cited in the answer</span>${renderParagraphs(passage)}</section>` : ''}</div>`;
-  return pageShell({ title: collapse(title) || 'Cited source', theme, body });
+  return pageShell({ title: collapse(title) || 'Cited source', theme, body, embed });
 }
 
 module.exports = {
