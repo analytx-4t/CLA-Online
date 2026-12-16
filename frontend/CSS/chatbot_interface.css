@@ -132,10 +132,10 @@ html.sidebar-collapsed .sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 .side-row:hover { background: var(--row-hover); }
 .new-chat-row { font-weight: 600; color: var(--text); }
 .plus-dot {
-  width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
-  background: var(--primary); color: #fff;
+  width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; color: var(--text);
 }
-.plus-dot svg { width: 15px; height: 15px; stroke-width: 2.4; }
+.plus-dot svg { width: 18px; height: 18px; stroke-width: 2; }
 .side-search { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; color: var(--muted); }
 .side-search:focus-within { background: var(--row-hover); }
 .side-search svg { width: 16px; height: 16px; }
@@ -180,11 +180,6 @@ html.sidebar-collapsed .sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 
 /* ---- Main ------------------------------------------------------------- */
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; background: var(--bg); }
-.chat-background-image {
-  position: absolute; inset: 0; background: url("../assets/Images/chatbackground_image.png") center / cover no-repeat;
-  opacity: var(--chat-bg-opacity); pointer-events: none; z-index: 0;
-}
-.chat-background-tint { position: absolute; inset: 0; background: var(--chat-tint); pointer-events: none; z-index: 0; }
 .conversation { position: relative; z-index: 1; flex: 1; overflow-y: auto; scroll-behavior: smooth; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 .thread { max-width: var(--column); margin: 0 auto; padding: 28px 24px 24px; }
 
@@ -198,7 +193,6 @@ html.sidebar-collapsed .sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 .app:not(.has-chat) .conversation { flex: 0 0 auto; overflow: visible; }
 .app:not(.has-chat) .main { justify-content: center; overflow-y: auto; }
 /* While reading an answer the court image stays, at half strength, so the text reads easily. */
-.app.has-chat .chat-background-image { opacity: calc(var(--chat-bg-opacity) * 0.45); }
 html[data-theme="dark"] .navbar-logo, html[data-theme="dark"] .welcome-logo { filter: invert(1) hue-rotate(180deg) brightness(1.1); }
 .app:not(.has-chat) .welcome { padding-top: 0; }
 .app:not(.has-chat) .composer-wrap { padding-bottom: 12vh; }
