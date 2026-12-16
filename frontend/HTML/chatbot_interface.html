@@ -17,7 +17,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="../CSS/chatbot_interface.css?v=20261216_v4">
+  <link rel="stylesheet" href="../CSS/chatbot_interface.css?v=20261217_v1">
 </head>
 
 <body>
@@ -96,6 +96,11 @@
           <div class="thread" id="thread" aria-live="polite"></div>
         </div>
 
+        <nav class="qnav" id="qnav" aria-label="Questions in this chat" hidden>
+          <div class="qnav-bars" id="qnavBars"></div>
+          <div class="qnav-pop" id="qnavPop" role="list" aria-label="Go to a question"></div>
+        </nav>
+
         <div class="composer-wrap" id="composerWrap">
           <form class="composer" id="composer" autocomplete="off">
             <div id="attachmentPreview" class="attachment-preview" hidden></div>
@@ -160,7 +165,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="../javascript/chatbot_interface.js?v=20261216_v4"></script>
+  <script src="../javascript/chatbot_interface.js?v=20261217_v1"></script>
 </body>
 
 </html>

@@ -330,10 +330,20 @@ function describeExpansion(expansion = {}) {
   return lines.join('\n');
 }
 
-function buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing }) {
+// How to answer a question that continues the conversation (the earlier turns are above).
+const FOLLOW_UP_GUIDANCE = {
+  follow_up: 'This question continues the conversation above. Answer the point it adds; do not repeat what earlier answers already said, but refer back to them where that helps ("as noted above, ...").',
+  correction: 'The user says the previous answer misread their question. Begin with one short sentence acknowledging that, then answer the question as they now mean it.',
+  challenge: 'The user is questioning or asking you to clarify an earlier answer. Begin by responding to that directly in one or two sentences: confirm the earlier statement, correct it, or qualify it, and say which. Then give only the law that settles the point, with citations. Do not rewrite the whole earlier answer.',
+};
+
+function buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing, followUpType = null }) {
   const parts = [`QUESTION:\n${question}`];
   if (standaloneQuestion && standaloneQuestion.trim() !== String(question || '').trim()) {
     parts.push(`THE QUESTION READ WITH THE EARLIER CONVERSATION:\n${standaloneQuestion}`);
+  }
+  if (followUpType && FOLLOW_UP_GUIDANCE[followUpType]) {
+    parts.push(`HOW TO ANSWER: ${FOLLOW_UP_GUIDANCE[followUpType]}`);
   }
   const analysis = describeExpansion(expansion);
   if (analysis) {
@@ -396,6 +406,7 @@ async function runReasoningAgent({
   expansion = {},
   initialPassages = [],
   history = [],
+  followUpType = null,
   attachmentContext = '',
   catalogueListing = '',
   search,
@@ -423,13 +434,16 @@ async function runReasoningAgent({
   // The conversation, as Responses API input items: earlier turns, the opening message, then each
   // model turn's output items (reasoning, function calls) and the function call outputs.
   const input = [];
-  for (const turn of (history || []).slice(-6)) {
+  // The first exchange (readers go back to it) and the most recent turns.
+  const turns = Array.isArray(history) ? history : [];
+  const kept = turns.length > 8 ? [...turns.slice(0, 2), ...turns.slice(-6)] : turns;
+  for (const turn of kept) {
     const content = String(turn?.content || '').trim();
     if (content) input.push({ role: turn.role === 'assistant' ? 'assistant' : 'user', content: content.slice(0, 1500) });
   }
   input.push({
     role: 'user',
-    content: buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing }),
+    content: buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing, followUpType }),
   });
 
   const trace = {

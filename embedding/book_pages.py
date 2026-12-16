@@ -40,6 +40,8 @@ def _book_path(file_name):
 def _words(text):
     text = re.sub(r"[­]", "", str(text or ""))
     text = re.sub(r"-\s*\n\s*", "", text)
+    # Dot leaders (". . . . ." in tables of cases and contents) match every line: drop them.
+    text = re.sub(r"(?:\.\s*){3,}", " ", text)
     return [w for w in re.split(r"\s+", text) if w]
 
 
@@ -54,14 +56,14 @@ def _passage_rects(page, passage):
     for start in range(0, max(1, len(words) - WINDOW_WORDS + 1), WINDOW_STEP):
         phrase = " ".join(words[start:start + WINDOW_WORDS])
         phrase = phrase.strip(" ,;:")
-        if len(phrase) < 12:
+        if len(phrase) < 12 or len(re.findall(r"[A-Za-z]{3,}", phrase)) < 3:
             continue
         try:
             rects.extend(page.search_for(phrase, quads=False))
         except Exception:
             continue
     tail = " ".join(words[-WINDOW_WORDS:])
-    if len(tail) >= 12:
+    if len(tail) >= 12 and len(re.findall(r"[A-Za-z]{3,}", tail)) >= 3:
         try:
             rects.extend(page.search_for(tail))
         except Exception:
@@ -142,8 +144,164 @@ def render_page(file_name, page, highlight="", zoom=2.0):
         }
 
 
+# ---------- THE CITED PASSAGE ONLY ----------
+#
+# The source panel shows only what the answer relied on: the highlighted lines of the printed
+# page, cropped from the rendered page, under the chapter and the nearest heading above them.
+
+EXCERPT_PAD = 5          # points above and below the highlighted lines
+RUNNING_HEAD_ZONE = 0.12  # top share of the page that holds the running head (chapter title)
+FOOTER_ZONE = 0.93
+
+
+def _line_text(line):
+    return "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+
+
+def _text_lines(page):
+    """[(bbox, text, size, bold, italic)] for every text line on the page, top to bottom."""
+    lines = []
+    for block in page.get_text("dict").get("blocks", []):
+        for line in block.get("lines", []):
+            text = _line_text(line)
+            spans = [s for s in line.get("spans", []) if s.get("text", "").strip()]
+            if not text or not spans:
+                continue
+            size = max(s.get("size", 0) for s in spans)
+            bold = all((s.get("flags", 0) & 16) or "bold" in s.get("font", "").lower() or "black" in s.get("font", "").lower() for s in spans)
+            italic = all((s.get("flags", 0) & 2) or "it" in s.get("font", "").lower()[-3:] for s in spans)
+            lines.append((fitz.Rect(line["bbox"]), text, size, bold, italic))
+    lines.sort(key=lambda l: (round(l[0].y0), l[0].x0))
+    return lines
+
+
+def _body_size(lines):
+    sizes = {}
+    for rect, text, size, bold, italic in lines:
+        sizes[round(size, 1)] = sizes.get(round(size, 1), 0) + len(text)
+    return max(sizes, key=sizes.get) if sizes else 10.0
+
+
+def _clean_label(text):
+    text = re.sub(r"\s+", " ", str(text or "")).strip(" .:-–—")
+    text = re.sub(r"(?<=\w)\d{1,3}$", "", text)  # a footnote marker stuck to the last word
+    return text
+
+
+def _running_head(lines, page_height):
+    """The chapter title printed at the top of the page, if any (not a bare page number)."""
+    top = [l for l in lines if l[0].y1 <= page_height * RUNNING_HEAD_ZONE]
+    text = " ".join(l[1] for l in top if not re.fullmatch(r"[\divxlcIVXLC.\s]+", l[1]))
+    text = _clean_label(text)
+    return text if 6 <= len(text) <= 220 else ""
+
+
+def _heading_above(lines, y, body_size, page_height):
+    """The nearest heading above `y`: a bold line, or one printed larger than the body text.
+    A heading set over two lines is joined."""
+    heading, last_rect = [], None
+    for rect, text, size, bold, italic in lines:
+        if rect.y1 > y + 1:
+            break
+        if rect.y1 <= page_height * RUNNING_HEAD_ZONE:
+            continue
+        is_heading = (bold or size >= body_size + 0.8) and 2 < len(text) <= 140 and not re.fullmatch(r"[\d.\s]+", text)
+        if not is_heading:
+            continue
+        if last_rect is not None and -4 <= rect.y0 - last_rect.y1 <= 8:
+            heading.append(text)
+        else:
+            heading = [text]
+        last_rect = rect
+    return _clean_label(" ".join(heading))
+
+
+def _crop(page, rects, zoom):
+    """A PNG of the highlighted lines, the full width of the text column."""
+    lines = _text_lines(page)
+    body = [l[0] for l in lines if page.rect.height * RUNNING_HEAD_ZONE < l[0].y0 < page.rect.height * FOOTER_ZONE]
+    x0 = min((r.x0 for r in body), default=page.rect.x0 + 36)
+    x1 = max((r.x1 for r in body), default=page.rect.x1 - 36)
+    top = min(r.y0 for r in rects)
+    bottom = max(r.y1 for r in rects)
+    # Stop short of the lines either side, so no half-cut line shows at the edges.
+    above = max((l[0].y1 for l in lines if l[0].y1 <= top + 1), default=top - EXCERPT_PAD)
+    below = min((l[0].y0 for l in lines if l[0].y0 >= bottom - 1), default=bottom + EXCERPT_PAD)
+    clip = fitz.Rect(max(page.rect.x0, x0 - 8), max(page.rect.y0, top - EXCERPT_PAD, above + 0.5),
+                     min(page.rect.x1, x1 + 8), min(page.rect.y1, bottom + EXCERPT_PAD, below - 0.5))
+    for rect in rects:
+        annot = page.add_highlight_annot(rect)
+        annot.set_colors(stroke=HIGHLIGHT_RGB)
+        annot.set_opacity(0.45)
+        annot.update()
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, annots=True, alpha=False)
+    return pix.tobytes("png"), pix.width, pix.height
+
+
+def render_excerpt(file_name, page_hint, highlight="", zoom=2.0):
+    """The cited passage of a book, cropped from the printed page(s): {page, label, pages,
+    chapter, heading, matched, crops: [{page, label, png, width, height}]}. A passage that runs
+    onto the next page is shown from both pages."""
+    path = _book_path(file_name)
+    if not path:
+        return {"error": "Book not found"}
+    try:
+        hint = int(page_hint)
+    except (TypeError, ValueError):
+        hint = 1
+    zoom = max(1.0, min(float(zoom or 2.0), MAX_ZOOM))
+    with fitz.open(path) as doc:
+        if not 1 <= hint <= doc.page_count:
+            return {"error": "Page out of range"}
+        # The stored page can be the page before the passage (a chunk runs on).
+        best, best_rects = hint, []
+        if highlight:
+            for number in [hint, hint + 1, hint - 1, hint + 2]:
+                if 1 <= number <= doc.page_count:
+                    rects = _passage_rects(doc[number - 1], highlight)
+                    if len(rects) > len(best_rects):
+                        best, best_rects = number, rects
+        page = doc[best - 1]
+        lines = _text_lines(page)
+        result = {
+            "page": best,
+            "label": page.get_label() or str(best),
+            "pages": doc.page_count,
+            "chapter": _running_head(lines, page.rect.height),
+            "heading": "",
+            "matched": bool(best_rects),
+            "crops": [],
+        }
+        if not best_rects:
+            return result
+        result["heading"] = _heading_above(lines, min(r.y0 for r in best_rects), _body_size(lines), page.rect.height)
+        png, width, height = _crop(page, best_rects, zoom)
+        result["crops"].append({"page": best, "label": result["label"], "width": width, "height": height,
+                                "png": base64.b64encode(png).decode("ascii")})
+        # The passage continues at the top of the next page.
+        if best < doc.page_count and max(r.y1 for r in best_rects) > page.rect.height * 0.7:
+            following = doc[best]
+            more = [r for r in _passage_rects(following, highlight) if r.y0 < following.rect.height * 0.45]
+            if more:
+                png, width, height = _crop(following, more, zoom)
+                result["crops"].append({"page": best + 1, "label": following.get_label() or str(best + 1),
+                                        "width": width, "height": height,
+                                        "png": base64.b64encode(png).decode("ascii")})
+        return result
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 1 and sys.argv[1] == "--excerpt":
+        out = render_excerpt(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
+        for i, crop in enumerate(out.get("crops", [])):
+            if len(sys.argv) > 5:
+                with open(f"{sys.argv[5]}_{i}.png", "wb") as f:
+                    f.write(base64.b64decode(crop.pop("png")))
+            else:
+                crop.pop("png")
+        print(out)
+        sys.exit(0)
     result = render_page(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
     png = result.pop("png", None)
     print(result)

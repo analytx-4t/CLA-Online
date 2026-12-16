@@ -972,11 +972,20 @@ def fetch_structured_document(source_table, record_id, focus_indices=None):
             "category": first["category"], "subject": first["subject"], "sections": first["sections"],
             "law_title": first["law_title"], "instrument_type": first["instrument_type"],
             "citation": first["citation"], "court": first["court"], "judge": first["judge"],
-            "doc_date": first["doc_date"],
+            "doc_date": first["doc_date"], "author": _catalogue_author(source_table, first["record_id"]),
         },
         "chunks": chunks,
         "complete": complete,
     }
+
+
+def _catalogue_author(source_table, record_id):
+    """The author of an article or expert query, from the CLA catalogue (None if unknown)."""
+    try:
+        import catalogue
+        return catalogue.record_author(source_table, record_id)
+    except Exception:
+        return None
 
 
 def fetch_source_details(source_table, record_id, parent_id=None, file_name=None, focus_indices=None):
@@ -1024,6 +1033,13 @@ def dispatch(payload):
         import book_pages
         return {"results": book_pages.render_page(payload.get("file_name"), payload.get("page"),
                                                   payload.get("highlight") or "", payload.get("zoom") or 2.0)}
+    if action == "html_to_pdf":
+        import html_pdf
+        return {"results": html_pdf.html_to_pdf(payload.get("html") or "", payload.get("title") or "CLA Online — Research note")}
+    if action == "book_excerpt":
+        import book_pages
+        return {"results": book_pages.render_excerpt(payload.get("file_name"), payload.get("page"),
+                                                     payload.get("highlight") or "", payload.get("zoom") or 2.0)}
     if action == "book_phrase_passages":
         return {"results": book_phrase_passages(payload.get("phrases") or [], payload.get("limit") or 6)}
     if action == "legislation_provisions":

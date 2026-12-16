@@ -13,11 +13,11 @@
  *   DELETE /api/chat/sessions/:id
  *   POST   /api/chat/sessions/:id/truncate         { message_id }  (edit & resend, regenerate)
  *   GET    /api/chat/sessions/:id/export           the chat as Markdown
- *   GET    /api/chat/messages/:id/export?format=docx|pdf   one answer with its citations
+ *   GET    /api/chat/messages/:id/export?format=docx|pdf|html   one answer with its citations (Word, PDF file, print page)
  *   POST   /api/chat/messages/:id/feedback         { rating: 'up'|'down'|null, comment? }
  *   GET    /api/projects    POST /api/projects { name }
  *   PATCH  /api/projects/:id { name }   DELETE /api/projects/:id
- *   GET    /api/book-view?file=&page=&q=           the cited book page(s), highlighted, no download
+ *   GET    /api/book-view?file=&page=&q=           the cited passage of a book only (cropped from the page), no download
  *   GET    /api/book-page.png?file=&page=&cited=&q=  one rendered book page
  */
 
@@ -130,64 +130,65 @@ function clampPage(page, cited, total) {
   return Math.min(Math.max(n, lo), hi);
 }
 
-function bookViewHtml({ book, fileName, cited, label, total, query, embed }) {
+/**
+ * The cited passage of a book and nothing else: the book's name, author and edition, the
+ * chapter and heading the passage sits under, then the highlighted lines cropped from the
+ * printed page. When the printed lines cannot be matched, the cited text is shown instead.
+ */
+function bookViewHtml({ book, fileName, excerpt, query, embed, theme }) {
   const title = book ? book.title : String(fileName || '').replace(/\.pdf$/i, '').replace(/_PRINT.*$/i, '').replace(/_/g, ' ');
-  const byline = book ? `${book.author} · ${book.edition} edition · ${book.publisher}` : '';
-  const pages = [];
-  for (let p = Math.max(1, cited - BOOK_PAGE_WINDOW); p <= Math.min(total || cited, cited + BOOK_PAGE_WINDOW); p += 1) pages.push(p);
-  const labelOf = (p) => (book && book.page_labels && book.page_labels[String(p)]) || String(p);
-  const src = (p) => `/api/book-page.png?${new URLSearchParams({ file: fileName, page: String(p), cited: String(cited), q: p === cited ? query : '' }).toString()}`;
+  const author = book && book.author ? book.author : '';
+  const details = book ? [book.edition ? `${book.edition} edition` : '', book.publisher || ''].filter(Boolean).join(' · ') : '';
+  const ex = { ...(excerpt || {}) };
+  const same = (a, b) => String(a || '').toLowerCase().replace(/[^a-z0-9]+/g, '') === String(b || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  // On front-matter pages the running head is only the book's own title.
+  if (same(ex.chapter, title) || same(ex.chapter, author)) ex.chapter = '';
+  const crops = Array.isArray(ex.crops) ? ex.crops : [];
+  const pageLabels = [...new Set(crops.map((c) => c.label))];
+  const pageText = pageLabels.length ? `Page${pageLabels.length > 1 ? 's' : ''} ${pageLabels.join('–')}` : (ex.label ? `Page ${ex.label}` : '');
+  const dark = theme === 'dark';
+  const passage = crops.length
+    ? crops.map((c) => `<img class="crop" alt="Cited passage, page ${escapeHtml(c.label)}" src="data:image/png;base64,${c.png}" width="${c.width}" height="${c.height}" draggable="false">`).join('')
+    : `<blockquote class="text">${escapeHtml(String(query || '').replace(/\s+/g, ' ').trim()) || 'The cited passage could not be shown.'}</blockquote>`;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(title)} — p. ${escapeHtml(label)} | CLA Online</title>
+<title>${escapeHtml(title)}${pageText ? ` — ${escapeHtml(pageText)}` : ''} | CLA Online</title>
 <style>
-  :root { --bg:#f5f2ea; --surface:#fffdf8; --ink:#1f1d1a; --muted:#6d675d; --line:#e4dccb; --accent:#8a6a2f; }
+  :root { --bg:${dark ? '#171717' : '#ffffff'}; --card:${dark ? '#1f1f1f' : '#fffdf8'}; --ink:${dark ? '#f4f4f4' : '#1f1d1a'}; --muted:${dark ? '#a3a3a3' : '#6d675d'}; --line:${dark ? 'rgba(255,255,255,.1)' : '#e8e1d2'}; --accent:${dark ? '#27b36a' : '#0C8742'}; --mark:#e0b400; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--ink); font-family:"Times New Roman", Times, serif; }
-  header { position:sticky; top:0; z-index:3; background:var(--surface); border-bottom:1px solid var(--line); padding:${embed ? '12px 18px' : '16px 28px'}; }
-  .kicker { font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); font-weight:700; }
-  h1 { font-size:${embed ? '19px' : '22px'}; margin:4px 0 2px; line-height:1.3; }
-  .byline { color:var(--muted); font-size:14px; }
-  .bar { display:flex; gap:8px; align-items:center; margin-top:10px; flex-wrap:wrap; font-size:14px; color:var(--muted); }
-  .bar button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:8px; padding:4px 10px; cursor:pointer; color:var(--ink); }
-  .bar button:disabled { opacity:.45; cursor:default; }
-  .bar .hint { margin-left:auto; }
-  main { max-width:${embed ? 'none' : '900px'}; margin:0 auto; padding:${embed ? '14px' : '24px'}; }
-  .page { background:#fff; border:1px solid var(--line); border-radius:6px; box-shadow:0 1px 3px rgba(0,0,0,.06); margin:0 0 18px; position:relative; scroll-margin-top:120px; }
-  .page.cited { outline:2px solid rgba(201,162,39,.55); outline-offset:2px; }
-  .page .tag { position:absolute; top:8px; right:10px; background:rgba(255,253,248,.92); border:1px solid var(--line); border-radius:999px; font-size:12px; padding:2px 9px; color:var(--muted); }
-  .page.cited .tag { color:var(--accent); font-weight:700; }
-  .page img { display:block; width:100%; height:auto; border-radius:6px; user-select:none; -webkit-user-drag:none; pointer-events:none; }
-  .page .loading { padding:60px 0; text-align:center; color:var(--muted); }
-  .note { color:var(--muted); font-size:13px; text-align:center; padding:4px 0 18px; }
+  main { max-width:${embed ? 'none' : '820px'}; margin:0 auto; padding:${embed ? '16px 20px 24px' : '32px 24px'}; }
+  .kicker { font:700 11px/1 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); background:${dark ? 'rgba(39,179,106,.12)' : 'rgba(12,135,66,.08)'}; display:inline-block; padding:4px 9px; border-radius:6px; }
+  h1 { font-size:${embed ? '20px' : '26px'}; margin:10px 0 4px; line-height:1.25; }
+  .author { font:600 15px/1.4 Inter, system-ui, sans-serif; }
+  .details { color:var(--muted); font:500 13px/1.5 Inter, system-ui, sans-serif; margin-top:2px; }
+  .where { margin:18px 0 10px; padding-top:14px; border-top:1px solid var(--line); font-family:Inter, system-ui, sans-serif; }
+  .where .label { font:700 11px/1.4 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
+  .where .chapter { font:italic 15px/1.45 "Times New Roman", Times, serif; color:var(--muted); margin:3px 0 8px; }
+  .where .heading { font:700 15px/1.4 Inter, system-ui, sans-serif; margin:2px 0 0; }
+  .passage { background:var(--card); border-left:4px solid var(--mark); border-radius:0 10px 10px 0; padding:12px 14px; margin-top:12px; }
+  .passage .page { font:700 11px/1 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin-bottom:10px; }
+  .crop { display:block; width:100%; height:auto; border-radius:4px; background:#fff; user-select:none; -webkit-user-drag:none; pointer-events:none; ${dark ? 'filter:brightness(.92);' : ''} }
+  .crop + .crop { margin-top:10px; border-top:1px dashed var(--line); padding-top:10px; }
+  .text { margin:0; font-size:17px; line-height:1.7; }
+  .note { color:var(--muted); font:500 12px/1.5 Inter, system-ui, sans-serif; margin-top:14px; }
   @media print { body { display:none; } }
 </style></head>
 <body oncontextmenu="return false">
-<header>
-  <div class="kicker">Book</div>
-  <h1>${escapeHtml(title)}</h1>
-  <div class="byline">${escapeHtml(byline)}</div>
-  <div class="bar"><button type="button" id="prev">◀ Previous page</button><button type="button" id="next">Next page ▶</button><button type="button" id="cited">Cited page (p. ${escapeHtml(label)})</button><span class="hint">Cited passage highlighted</span></div>
-</header>
 <main>
-${pages.map((p) => `<section class="page${p === cited ? ' cited' : ''}" id="p${p}" data-page="${p}"><span class="tag">${p === cited ? 'Cited · ' : ''}p. ${escapeHtml(labelOf(p))}</span><img alt="Page ${escapeHtml(labelOf(p))}" loading="${p === cited ? 'eager' : 'lazy'}" src="${escapeHtml(src(p))}" draggable="false"></section>`).join('\n')}
-<div class="note">Only the pages around the cited passage are shown.</div>
+  <span class="kicker">Book</span>
+  <h1>${escapeHtml(title)}</h1>
+  ${author ? `<div class="author">${escapeHtml(author)}</div>` : ''}
+  ${details ? `<div class="details">${escapeHtml(details)}</div>` : ''}
+  ${ex.chapter || ex.heading ? `<div class="where">
+    ${ex.chapter ? `<div class="label">Chapter</div><div class="chapter">${escapeHtml(ex.chapter)}</div>` : ''}
+    ${ex.heading ? `<div class="label">Heading</div><div class="heading">${escapeHtml(ex.heading)}</div>` : ''}
+  </div>` : ''}
+  <section class="passage">
+    ${pageText ? `<div class="page">${escapeHtml(pageText)} · Passage cited in the answer</div>` : ''}
+    ${passage}
+  </section>
+  <p class="note">Only the passage cited in the answer is shown.</p>
 </main>
-<script>
-(function(){
-  var pages=[].slice.call(document.querySelectorAll('.page')); var cited=${cited};
-  var idx=pages.findIndex(function(el){return Number(el.dataset.page)===cited;});
-  function go(i,smooth){ if(i<0||i>=pages.length) return; idx=i; pages[i].scrollIntoView({behavior:smooth?'smooth':'auto',block:'start'}); update(); }
-  function update(){ document.getElementById('prev').disabled=idx<=0; document.getElementById('next').disabled=idx>=pages.length-1; }
-  document.getElementById('prev').onclick=function(){go(idx-1,true)};
-  document.getElementById('next').onclick=function(){go(idx+1,true)};
-  document.getElementById('cited').onclick=function(){go(pages.findIndex(function(el){return Number(el.dataset.page)===cited;}),true)};
-  var img=document.querySelector('.page.cited img');
-  function land(){ var el=document.querySelector('.page.cited'); if(!el) return; var hit=Number(img && img.dataset.hit); window.scrollTo(0, el.offsetTop-110 + (hit>0 && img ? Math.max(0, hit*img.clientHeight-80) : 0)); update(); }
-  if(img){ fetch(img.src.replace('/api/book-page.png','/api/book-page.json'),{cache:'force-cache'}).then(function(r){return r.json()}).then(function(m){ if(m && m.first_hit) img.dataset.hit=m.first_hit; if(img.complete) land(); }).catch(function(){});
-    if(img.complete) land(); else img.addEventListener('load', land); }
-  update();
-})();
-</script>
 </body></html>`;
 }
 
@@ -298,6 +299,26 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
       const question = await chatStore.questionBefore(message);
       const sources = (message.metadata && message.metadata.sources) || [];
       const format = new URL(req.url, 'http://localhost').searchParams.get('format') || 'docx';
+      if (format === 'pdf') {
+        // A real PDF file; if it cannot be made, the print-ready page (Save as PDF) instead.
+        try {
+          const html = answerToPrintHtml({ question, answer: message.content, sources, autoPrint: false });
+          const made = await runPythonAction({ action: 'html_to_pdf', html, title: `CLA Online — ${String(question || 'Research note').slice(0, 80)}` }, { timeoutMs: 30000 });
+          if (made && made.pdf) {
+            const buffer = Buffer.from(made.pdf, 'base64');
+            res.writeHead(200, {
+              'Content-Type': 'application/pdf',
+              'Content-Disposition': `attachment; filename="${exportFileName(question, 'pdf')}"`,
+              'Content-Length': buffer.length,
+              'Cache-Control': 'no-store',
+            });
+            res.end(buffer);
+            return true;
+          }
+        } catch (error) {
+          console.warn('[Export] PDF not made, sending the print page:', error.message);
+        }
+      }
       if (format === 'pdf' || format === 'html') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(answerToPrintHtml({ question, answer: message.content, sources, autoPrint: format === 'pdf' }));
@@ -351,21 +372,25 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
       const query = (params.get('q') || '').slice(0, 900);
 
       if (pathname === '/api/book-view') {
-        let cited = Math.max(1, parseInt(params.get('page') || '1', 10) || 1);
-        // The stored page of a chunk can be the page before the passage (a chunk runs on):
-        // find the page that holds the passage before showing it.
-        if (query) {
+        const page = Math.max(1, parseInt(params.get('page') || '1', 10) || 1);
+        if (!allowBookPage(req, `${fileName}|${page}|excerpt`)) {
+          res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Too many book passages opened. Please try again later.');
+          return true;
+        }
+        const key = `excerpt|${fileName}|${page}|${query}`;
+        let excerpt = imageCache.get(key);
+        if (!excerpt) {
           try {
-            const found = await runPythonAction({ action: 'locate_book_passage', file_name: fileName, page: cited, text: query }, { timeoutMs: 20000 });
-            if (Number.isFinite(found)) cited = found;
-            else if (found && Number.isFinite(found.page)) cited = found.page;
+            excerpt = await runPythonAction({ action: 'book_excerpt', file_name: fileName, page, highlight: query, zoom: 2.0 }, { timeoutMs: 30000 });
+            if (excerpt && !excerpt.error) cacheImage(key, excerpt);
           } catch (error) {
-            console.warn('[Book view] Passage not located:', error.message);
+            console.warn('[Book view] Passage not rendered:', error.message);
+            excerpt = null;
           }
         }
-        const label = (book && book.page_labels && book.page_labels[String(cited)]) || String(cited);
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'SAMEORIGIN' });
-        res.end(bookViewHtml({ book, fileName, cited, label, total, query, embed: params.get('embed') === '1' }));
+        res.end(bookViewHtml({ book, fileName, excerpt: excerpt && !excerpt.error ? excerpt : null, query, embed: params.get('embed') === '1', theme: params.get('theme') }));
         return true;
       }
 

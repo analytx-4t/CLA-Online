@@ -140,6 +140,30 @@ def load():
     return _CATALOGUE
 
 
+_AUTHORS = None
+_AUTHORS_MTIME = None
+
+
+def record_author(table, record_id):
+    """The author recorded in the catalogue for one record (articles, expert queries), or None."""
+    global _AUTHORS, _AUTHORS_MTIME
+    data = load()
+    if _AUTHORS is None or _AUTHORS_MTIME != _CATALOGUE_MTIME:
+        _AUTHORS = {}
+        for r in data.get("records", []):
+            author = _clean(r.get("author") or "", 160)
+            if author:
+                _AUTHORS[(str(r.get("t") or "").lower(), str(r.get("id")))] = author
+        _AUTHORS_MTIME = _CATALOGUE_MTIME
+    table = str(table or "").lower()
+    aliases = {table, table.rstrip("s"), table + "s"}
+    for name in aliases:
+        author = _AUTHORS.get((name, str(record_id)))
+        if author:
+            return author
+    return None
+
+
 def books():
     global _BOOKS
     if _BOOKS is None:

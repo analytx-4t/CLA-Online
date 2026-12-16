@@ -125,8 +125,12 @@ function createAskDelivery({ db, chatStore, generateFlash }) {
     if (persist) {
       try {
         if (!historyLength) {
-          const history = await chatStore.recentHistory(sessionId);
+          const [history, questions] = await Promise.all([
+            chatStore.recentHistory(sessionId),
+            typeof chatStore.questionsOf === 'function' ? chatStore.questionsOf(sessionId) : Promise.resolve([]),
+          ]);
           payload.history = history;
+          payload.earlier_questions = questions;
           historyLength = history.length;
         }
         const saved = await chatStore.saveQuestion({ sessionId, question, projectId: payload.project_id || null, requestId });

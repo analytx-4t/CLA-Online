@@ -18,7 +18,7 @@ const { randomUUID } = require('crypto');
 const WORKSPACE_USER = 'shared-workspace';
 const MAX_TITLE_LENGTH = 80;
 const MAX_PROJECT_NAME = 60;
-const HISTORY_MESSAGES = 6;
+const HISTORY_MESSAGES = 12;
 
 function nowIso() {
   return new Date().toISOString();
@@ -164,16 +164,40 @@ function createChatStore(db, { generateTitle = null } = {}) {
   }
 
   // The last few turns before a new question, for the follow-up contextualizer.
+  /**
+   * The conversation an answer is written in: the first exchange of the chat (readers go back
+   * to it) and the most recent turns.
+   */
   async function recentHistory(sessionId) {
     if (!isValidId(sessionId)) return [];
-    const docs = await messages
+    const usable = (m) => m.content && !(m.metadata && m.metadata.pending);
+    const view = (m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content).slice(0, 2500) });
+    const recent = (await messages
       .find({ session_id: sessionId })
       .sort({ sequence_number: -1, created_at: -1 })
       .limit(HISTORY_MESSAGES)
+      .toArray()).reverse().filter(usable);
+    const first = (await messages
+      .find({ session_id: sessionId })
+      .sort({ sequence_number: 1, created_at: 1 })
+      .limit(2)
+      .toArray()).filter(usable);
+    const key = (m) => m.message_id || String(m._id);
+    const seen = new Set(recent.map(key));
+    const opening = first.filter((m) => !seen.has(key(m)));
+    return [...opening, ...recent].map(view);
+  }
+
+  /** Every question asked in the chat, oldest first (for reading a follow-up). */
+  async function questionsOf(sessionId) {
+    if (!isValidId(sessionId)) return [];
+    const docs = await messages
+      .find({ session_id: sessionId, role: 'user' })
+      .sort({ sequence_number: 1, created_at: 1 })
+      .project({ content: 1 })
+      .limit(60)
       .toArray();
-    return docs.reverse()
-      .filter((m) => m.content && !(m.metadata && m.metadata.pending))
-      .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content).slice(0, 1500) }));
+    return docs.map((m) => String(m.content || '').trim()).filter(Boolean);
   }
 
   async function nextSequence(sessionId) {
@@ -345,6 +369,7 @@ function createChatStore(db, { generateTitle = null } = {}) {
     getMessage,
     questionBefore,
     recentHistory,
+    questionsOf,
     saveQuestion,
     saveAnswer,
     titleAfterFirstAnswer,

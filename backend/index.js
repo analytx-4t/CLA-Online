@@ -1202,8 +1202,19 @@ async function startServer() {
               // A book chunk is one source; its id is the record id itself.
               if (!citedIds.length && recordId) citedIds.push(recordId);
             }
-            // Books are shown page by page (the chat's book viewer); the whole PDF is never offered.
-            htmlResponse = renderCitationPage(details, { theme, citedIds, highlightText: highlight, claim, pdfUrl: null, embed });
+            // Only the cited passages are shown; the reader can open the full text in its own tab.
+            const fullParams = new URLSearchParams(params);
+            fullParams.delete('embed');
+            fullParams.set('full', '1');
+            const citedParams = new URLSearchParams(params);
+            citedParams.delete('full');
+            htmlResponse = renderCitationPage(details, {
+              theme, citedIds, highlightText: highlight, claim, embed,
+              full: params.get('full') === '1',
+              fullUrl: `/api/citation?${fullParams.toString()}`,
+              citedUrl: `/api/citation?${citedParams.toString()}`,
+              author: params.get('author') || '',
+            });
           }
 
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1432,6 +1443,7 @@ async function startServer() {
           const contextualResult = await contextualizeUserQuery({
             question: question.trim(),
             chatHistory: payload.history || payload.chatHistory || [],
+            earlierQuestions: Array.isArray(payload.earlier_questions) ? payload.earlier_questions : null,
             db,
             sessionId: req.requestContext.sessionId
           });
@@ -1856,6 +1868,7 @@ async function startServer() {
                 catalogueListing: catalogue ? catalogue.listing : '',
                 onTextDelta: typeof req.onAnswerDelta === 'function' ? req.onAnswerDelta : null,
                 history: chatSessionHistory,
+                followUpType: contextualResult.isFollowUp ? (contextualResult.followUpType || 'follow_up') : null,
                 attachmentContext,
                 requestContext: req.requestContext,
                 search: (requests) => runReasoningToolSearches(requests, authorityContext),

@@ -36,6 +36,7 @@
     panelOpenTab: $('sourceOpenTab'), panelClose: $('sourceClose'), panelPrev: $('sourcePrev'), panelNext: $('sourceNext'),
     menu: $('menu'), dialog: $('dialog'), dialogTitle: $('dialogTitle'), dialogText: $('dialogText'), dialogInput: $('dialogInput'),
     dialogError: $('dialogError'), dialogOk: $('dialogOk'), dialogCancel: $('dialogCancel'), toast: $('toast'),
+    main: $('main'), composerWrap: $('composerWrap'), qnav: $('qnav'), qnavBars: $('qnavBars'), qnavPop: $('qnavPop'),
   };
 
   const ICONS = {
@@ -481,7 +482,7 @@
     openMenu(anchor, [
       { text: 'Rename', icon: ICONS.pencil, action: () => startRename(id) },
       { text: 'Copy link', icon: ICONS.link, action: () => copyText(`${location.origin}${location.pathname}#c=${encodeURIComponent(id)}`, 'Link copied') },
-      { text: 'Export chat (Markdown)', icon: ICONS.md, action: () => { window.location.href = `${API}/api/chat/sessions/${encodeURIComponent(id)}/export`; } },
+      { text: 'Download whole chat (text file)', icon: ICONS.md, action: () => downloadFile(`${API}/api/chat/sessions/${encodeURIComponent(id)}/export`) },
       '-',
       ...moveItems(session),
       '-',
@@ -634,6 +635,7 @@
     el.thread.innerHTML = '';
     closePanel();
     setHasChat(false);
+    renderQnav();
     history.replaceState(null, '', location.pathname);
     renderSidebar();
     el.input.value = '';
@@ -659,7 +661,13 @@
       setHasChat(state.messages.length > 0);
       history.replaceState(null, '', `#c=${encodeURIComponent(id)}`);
       renderSidebar();
-      if (scroll === 'bottom') requestAnimationFrame(() => { el.conversation.scrollTop = el.conversation.scrollHeight; });
+      // Opening a chat lands on its latest answer at once, not by scrolling through the whole chat.
+      if (scroll === 'bottom') requestAnimationFrame(() => {
+        el.conversation.style.scrollBehavior = 'auto';
+        el.conversation.scrollTop = el.conversation.scrollHeight;
+        el.conversation.style.scrollBehavior = '';
+        updateQnavActive();
+      });
     } catch (error) {
       toast(error.status === 404 ? 'That chat no longer exists.' : 'Could not open the chat.');
       if (error.status === 404) newChat();
@@ -684,6 +692,7 @@
   function renderThread() {
     el.thread.innerHTML = state.messages.map((m, i) => messageHtml(m, i)).join('');
     markLatest();
+    renderQnav();
   }
 
   function markLatest() {
@@ -761,6 +770,7 @@
     const html = messageHtml(state.messages[index], index);
     if (node) node.outerHTML = html; else el.thread.insertAdjacentHTML('beforeend', html);
     markLatest();
+    if (state.messages[index] && state.messages[index].role === 'user') renderQnav();
   }
 
   function nearBottom() {
@@ -791,7 +801,8 @@
     if (act === 'toggle-sources') { target.closest('.sources').classList.toggle('open'); return; }
     if (act === 'copy') { copyText(plainAnswer(m), 'Answer copied'); flashCheck(target); return; }
     if (act === 'copy-q') { copyText(m.content, 'Question copied'); return; }
-    if (act === 'export') { exportMenu(m, target); return; }
+    // The menu opens on this click: it must not reach the page's "click outside closes menus".
+    if (act === 'export') { event.stopPropagation(); exportMenu(m, target); return; }
     if (act === 'regenerate') { regenerate(index); return; }
     if (act === 'edit') { startEdit(index); return; }
     if (act === 'up' || act === 'down') { rate(index, act, target); }
@@ -833,10 +844,24 @@
   }
 
   function exportMenu(m, anchor) {
+    const base = `${API}/api/chat/messages/${encodeURIComponent(m.id)}/export`;
     openMenu(anchor, [
-      { text: 'Word document (.docx)', icon: ICONS.word, action: () => { window.location.href = `${API}/api/chat/messages/${encodeURIComponent(m.id)}/export?format=docx`; } },
-      { text: 'PDF (print to PDF)', icon: ICONS.pdf, action: () => { window.open(`${API}/api/chat/messages/${encodeURIComponent(m.id)}/export?format=pdf`, '_blank', 'noopener'); } },
+      { label: 'Download this answer' },
+      { text: 'Word document (.docx)', icon: ICONS.word, action: () => downloadFile(`${base}?format=docx`, 'Downloading the Word document…') },
+      { text: 'PDF document (.pdf)', icon: ICONS.pdf, action: () => downloadFile(`${base}?format=pdf`, 'Downloading the PDF…') },
     ], null);
+  }
+
+  // A file download that never navigates away from the chat.
+  function downloadFile(url, message) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = '';
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    if (message) toast(message);
   }
 
   async function rate(index, rating, button) {
@@ -1165,6 +1190,7 @@
     if (source.is_book) {
       const params = new URLSearchParams({ file: source.file_name || source.filename || '', page: String(source.page_number || source.page_no || 1) });
       if (passageText) params.set('q', passageText.slice(0, 700));
+      params.set('theme', theme);
       if (embed) params.set('embed', '1');
       return `${API}/api/book-view?${params.toString()}`;
     }
@@ -1176,6 +1202,7 @@
     if (passageText) params.set('highlight', passageText.slice(0, 600));
     if (claim) params.set('claim', claim.slice(0, 320));
     if (source.title) params.set('title', String(source.title).slice(0, 200));
+    if (source.author) params.set('author', String(source.author).slice(0, 120));
     params.set('theme', theme);
     if (embed) params.set('embed', '1');
     return `${API}/api/citation?${params.toString()}`;
@@ -1202,6 +1229,7 @@
     el.panelFrame.src = sourceUrl(source, claim, true);
     el.panel.hidden = false;
     document.documentElement.classList.add('panel-open');
+    requestAnimationFrame(layoutQnav);
     const ordered = m.sources.map((s) => s.number);
     const pos = ordered.indexOf(number);
     el.panelPrev.disabled = pos <= 0;
@@ -1214,6 +1242,7 @@
     el.panel.hidden = true;
     el.panelFrame.src = 'about:blank';
     document.documentElement.classList.remove('panel-open');
+    requestAnimationFrame(layoutQnav);
     el.thread.querySelectorAll('.cite.active, .source-item.active').forEach((b) => b.classList.remove('active'));
     const trigger = el.panel._trigger;
     state.panel = null;
@@ -1233,6 +1262,125 @@
   el.panelClose.addEventListener('click', closePanel);
   el.panelPrev.addEventListener('click', () => stepPanel(-1));
   el.panelNext.addEventListener('click', () => stepPanel(1));
+
+  // ---------------------------------------------------------------------------
+  // Question navigator: a bar per question at the right edge. Hovering shows the
+  // questions; clicking one scrolls to it. The bar of the question in view is marked.
+  // ---------------------------------------------------------------------------
+
+  const qnav = { items: [], active: -1, hideTimer: null, frame: 0 };
+
+  function questionNodes() {
+    return [...el.thread.querySelectorAll('.msg-user')];
+  }
+
+  function renderQnav() {
+    const questions = [];
+    state.messages.forEach((m, i) => { if (m.role === 'user') questions.push({ index: i, text: String(m.content || '').replace(/\s+/g, ' ').trim() }); });
+    qnav.items = questions;
+    el.qnav.hidden = questions.length === 0;
+    if (!questions.length) { el.qnavBars.innerHTML = ''; el.qnavPop.innerHTML = ''; return; }
+    el.qnavBars.innerHTML = questions.map((q, n) => `<button type="button" class="qnav-bar" data-q="${n}" aria-label="Question ${n + 1}: ${escapeHtml(q.text.slice(0, 120))}"></button>`).join('');
+    el.qnavPop.innerHTML = questions.map((q, n) => `<button type="button" class="qnav-item" role="listitem" data-q="${n}" title="${escapeHtml(q.text.slice(0, 400))}"><span class="qn">${n + 1}</span><span class="qt">${escapeHtml(q.text)}</span></button>`).join('');
+    layoutQnav();
+    updateQnavActive();
+  }
+
+  // Bars close up when there are many, and scroll (centred on the current one) beyond that.
+  function layoutQnav() {
+    if (el.qnav.hidden) return;
+    el.qnav.style.bottom = `${(el.composerWrap ? el.composerWrap.offsetHeight : 120) + 8}px`;
+    const room = el.qnav.clientHeight - 16;
+    const count = qnav.items.length;
+    const gap = count > 1 ? Math.max(1, Math.min(7, Math.floor((room - count * 14) / (count - 1)))) : 7;
+    el.qnavBars.style.setProperty('--qgap', `${gap}px`);
+    // Keep the answer text clear of the bars when the column reaches the edge.
+    const thread = el.thread.getBoundingClientRect();
+    const main = el.main.getBoundingClientRect();
+    el.main.classList.toggle('qnav-tight', main.right - thread.right < 46);
+  }
+
+  function updateQnavActive() {
+    qnav.frame = 0;
+    if (el.qnav.hidden) return;
+    const nodes = questionNodes();
+    if (!nodes.length) return;
+    const top = el.conversation.getBoundingClientRect().top;
+    const line = top + el.conversation.clientHeight * 0.3;
+    let active = 0;
+    nodes.forEach((node, n) => { if (node.getBoundingClientRect().top <= line) active = n; });
+    if (el.conversation.scrollTop + el.conversation.clientHeight >= el.conversation.scrollHeight - 4) {
+      // At the very end the last question is the one being read, even if it starts higher up.
+      const last = nodes[nodes.length - 1].getBoundingClientRect().top;
+      if (last < top + el.conversation.clientHeight) active = nodes.length - 1;
+    }
+    if (active === qnav.active && el.qnavBars.querySelector('.qnav-bar.active')) return;
+    qnav.active = active;
+    el.qnavBars.querySelectorAll('.qnav-bar').forEach((b, n) => { b.classList.toggle('active', n === active); b.setAttribute('aria-current', n === active ? 'true' : 'false'); });
+    el.qnavPop.querySelectorAll('.qnav-item').forEach((b, n) => b.classList.toggle('active', n === active));
+    const bar = el.qnavBars.querySelector('.qnav-bar.active');
+    if (bar && el.qnavBars.scrollHeight > el.qnavBars.clientHeight) {
+      el.qnavBars.scrollTop = bar.offsetTop - el.qnavBars.clientHeight / 2;
+    }
+  }
+
+  function goToQuestion(n) {
+    const node = questionNodes()[n];
+    if (!node) return;
+    const top = el.conversation.scrollTop + node.getBoundingClientRect().top - el.conversation.getBoundingClientRect().top - 16;
+    el.conversation.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    qnav.active = -1;
+    setTimeout(updateQnavActive, 450);
+  }
+
+  function openQnav(hoverIndex) {
+    clearTimeout(qnav.hideTimer);
+    el.qnav.classList.add('open');
+    el.qnavPop.querySelectorAll('.qnav-item').forEach((b, n) => b.classList.toggle('hover', n === hoverIndex));
+    if (hoverIndex != null) {
+      const item = el.qnavPop.querySelector(`.qnav-item[data-q="${hoverIndex}"]`);
+      if (item) {
+        const pop = el.qnavPop;
+        if (item.offsetTop < pop.scrollTop || item.offsetTop + item.offsetHeight > pop.scrollTop + pop.clientHeight) pop.scrollTop = item.offsetTop - pop.clientHeight / 2;
+      }
+    }
+  }
+  function closeQnav(delay = 160) {
+    clearTimeout(qnav.hideTimer);
+    qnav.hideTimer = setTimeout(() => el.qnav.classList.remove('open'), delay);
+  }
+
+  el.qnavBars.addEventListener('mouseover', (event) => {
+    const bar = event.target.closest('.qnav-bar');
+    openQnav(bar ? Number(bar.dataset.q) : null);
+  });
+  el.qnavBars.addEventListener('mouseleave', () => closeQnav());
+  el.qnavPop.addEventListener('mouseenter', () => openQnav(null));
+  el.qnavPop.addEventListener('mouseleave', () => closeQnav());
+  el.qnavBars.addEventListener('focusin', (event) => {
+    const bar = event.target.closest('.qnav-bar');
+    if (bar) openQnav(Number(bar.dataset.q));
+  });
+  el.qnav.addEventListener('focusout', (event) => { if (!el.qnav.contains(event.relatedTarget)) closeQnav(0); });
+  el.qnav.addEventListener('click', (event) => {
+    const target = event.target.closest('[data-q]');
+    if (!target) return;
+    goToQuestion(Number(target.dataset.q));
+    if (target.classList.contains('qnav-item')) closeQnav(0);
+  });
+  el.qnav.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { closeQnav(0); return; }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const bars = [...el.qnavBars.querySelectorAll('.qnav-bar')];
+    const at = bars.indexOf(document.activeElement);
+    if (at < 0) return;
+    event.preventDefault();
+    const next = bars[Math.max(0, Math.min(bars.length - 1, at + (event.key === 'ArrowDown' ? 1 : -1)))];
+    next.focus();
+  });
+  el.conversation.addEventListener('scroll', () => { if (!qnav.frame) qnav.frame = requestAnimationFrame(updateQnavActive); }, { passive: true });
+  window.addEventListener('resize', () => { layoutQnav(); updateQnavActive(); });
+  if (window.ResizeObserver && el.composerWrap) new ResizeObserver(() => layoutQnav()).observe(el.composerWrap);
 
   // ---------------------------------------------------------------------------
   // Attachments (off unless the server enables them)
