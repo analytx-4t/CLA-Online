@@ -972,18 +972,20 @@ def fetch_structured_document(source_table, record_id, focus_indices=None):
             "category": first["category"], "subject": first["subject"], "sections": first["sections"],
             "law_title": first["law_title"], "instrument_type": first["instrument_type"],
             "citation": first["citation"], "court": first["court"], "judge": first["judge"],
-            "doc_date": first["doc_date"], "author": _catalogue_author(source_table, first["record_id"]),
+            "doc_date": first["doc_date"], "author": _catalogue_author(source_table, first["record_id"], first["file_name"], first["doc_title"]),
         },
         "chunks": chunks,
         "complete": complete,
     }
 
 
-def _catalogue_author(source_table, record_id):
+def _catalogue_author(source_table, record_id, file_name=None, title=None):
     """The author of an article or expert query, from the CLA catalogue (None if unknown)."""
+    if not re.search(r"article|query", str(source_table or ""), re.I):
+        return None
     try:
         import catalogue
-        return catalogue.record_author(source_table, record_id)
+        return catalogue.record_author(source_table, record_id, file_name, title)
     except Exception:
         return None
 

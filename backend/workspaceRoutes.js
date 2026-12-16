@@ -23,7 +23,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { answerToDocx, answerToPrintHtml, exportFileName } = require('./answerExport');
+const { answerToDocx, answerToPrintHtml, exportFileName, chatToPlainText } = require('./answerExport');
 
 const ATTACHMENTS_ENABLED = String(process.env.ATTACHMENTS_ENABLED || 'false').toLowerCase() === 'true';
 // How far a reader may page away from the cited page in the book viewer.
@@ -259,19 +259,14 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
       const session = await chatStore.getSession(decodeURIComponent(m[1]));
       if (!session) { sendJson(res, 404, { error: 'Chat not found.' }); return true; }
       const messages = await chatStore.getMessages(session.session_id);
-      const md = [`# ${session.title || 'CLA Online chat'}`, ''];
-      for (const msg of messages) {
-        md.push(msg.role === 'user' ? `**You:** ${msg.content}` : msg.content, '');
-        const sources = (msg.metadata && msg.metadata.sources) || [];
-        if (msg.role === 'assistant' && sources.length) {
-          md.push('Sources:', ...sources.map((s) => `[${s.number}] ${s.title}`), '');
-        }
-      }
+      const text = chatToPlainText({ title: session.title, messages });
       res.writeHead(200, {
-        'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${exportFileName(session.title, 'md')}"`,
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${exportFileName(session.title, 'txt')}"`,
+        'Cache-Control': 'no-store',
       });
-      res.end(md.join('\n'));
+      // The byte-order mark makes older Windows editors read the text as UTF-8 (₹, §, –).
+      res.end(`\ufeff${text.replace(/\n/g, '\r\n')}`);
       return true;
     }
 

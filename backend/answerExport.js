@@ -189,9 +189,54 @@ ${autoPrint ? '<script>window.addEventListener("load",function(){setTimeout(func
 </body></html>`;
 }
 
+// ---------------------------------------------------------------------------
+// Whole chat as plain text (opens in any editor; no markdown symbols)
+// ---------------------------------------------------------------------------
+
+function plainInline(text) {
+  return inlineRuns(text).map((run) => run.text).join('').replace(/\s+/g, ' ').trim();
+}
+
+function answerToPlainText(markdown) {
+  const lines = [];
+  for (const block of answerBlocks(markdown)) {
+    const text = plainInline(block.text);
+    if (!text) continue;
+    if (block.kind === 'h2') lines.push('', text.toUpperCase());
+    else if (block.kind === 'h3') lines.push('', text);
+    else if (block.kind === 'li') lines.push(`  • ${text}`);
+    else if (block.kind === 'oli') lines.push(`  ${block.n}. ${text}`);
+    else if (block.kind === 'quote') lines.push(`  "${text}"`);
+    else lines.push('', text);
+  }
+  return lines.join('\n').replace(/^\n+/, '');
+}
+
+function chatToPlainText({ title, messages, exportedAt = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) }) {
+  const rule = '-'.repeat(60);
+  const out = [title || 'CLA Online chat', `CLA Online — exported ${exportedAt}`, ''];
+  let q = 0;
+  for (const msg of messages || []) {
+    if (msg.role === 'user') {
+      q += 1;
+      out.push(rule, `QUESTION ${q}`, String(msg.content || '').trim(), '');
+      continue;
+    }
+    if (msg.role !== 'assistant' || !String(msg.content || '').trim()) continue;
+    out.push('ANSWER', answerToPlainText(msg.content), '');
+    const sources = (msg.metadata && msg.metadata.sources) || [];
+    if (sources.length) {
+      out.push('Sources');
+      sources.forEach((source, i) => out.push(`  [${source.number || i + 1}] ${sourceLine(source)}`));
+      out.push('');
+    }
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
 function exportFileName(question, extension) {
   const base = String(question || 'CLA answer').replace(/[^A-Za-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'CLA answer';
   return `${base}.${extension}`;
 }
 
-module.exports = { answerToDocx, answerToPrintHtml, answerBlocks, inlineRuns, exportFileName };
+module.exports = { answerToDocx, answerToPrintHtml, answerBlocks, inlineRuns, exportFileName, chatToPlainText };

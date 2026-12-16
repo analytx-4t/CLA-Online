@@ -1214,6 +1214,7 @@ async function startServer() {
               fullUrl: `/api/citation?${fullParams.toString()}`,
               citedUrl: `/api/citation?${citedParams.toString()}`,
               author: params.get('author') || '',
+              title: params.get('title') || '',
             });
           }
 

@@ -73,8 +73,13 @@ function fixSpacedLetters(text) {
   });
 }
 
+function splitCitationFromName(text) {
+  return text.replace(/(\[\d{4}\]\s+\d+\s+[A-Z]{2,6}(?:\s+\(Mag\.\))?\s+\d+)(?=[A-Z][a-z])/g, '$1\n');
+}
+
 function cleanChunkText(text) {
-  return fixSpacedLetters(repairLostCharacters(String(text || '')).replace(/\r\n?/g, '\n').replace(/[ \t ]+/g, ' '));
+  // A journal citation run into the author's name: "[2015] 125 CLA (Mag.) 59Nikhil" → new line.
+  return splitCitationFromName(fixSpacedLetters(repairLostCharacters(String(text || '')).replace(/\r\n?/g, '\n').replace(/[ \t ]+/g, ' ')));
 }
 
 /**
@@ -118,6 +123,9 @@ const AFTER_HELD = /(?<=\bHeld\b[^\[\]]{0,240}\[\s*Paras?\b[^\]]{0,40}\]\s*\.?)\
 const CASE_HEADINGS = /^(SYNOPSIS|Synopsis|COMMENTS?|Comments?|Editorial [Cc]omments?|HEADNOTES?|Headnotes?|JUDGMENT|Judgment|ORDER|Order|FACTS|Facts|Held)\b[:.]?(?=\s+[A-Z“"(]|\s*$)/;
 const SECTION_HEAD_INLINE = /(?<=[.:;]\s|^)(?=\d{1,3}[A-Z]{0,4}\.\s+[A-Z][^\n.]{2,180}\n)/gm;
 const SECTION_HEADING = /^(\d{1,3}[A-Z]{0,4})\.\s+(.{2,200})$/;
+// Amendment footnotes ("6. Enforced w.e.f. 01.04.2014 vide Notification …") look like section
+// headings but are not.
+const AMENDMENT_NOTE = /^\d{1,3}[A-Z]{0,4}\.\s+(?:Enforced|Substituted|Inserted|Omitted|Added|Renumbered|Re-?numbered|Amended|Deleted|Subs\.|Ins\.|Words?\b|The words\b|Proviso\b|Clause\b|Sub-section\b)|\bw\.e\.f\.|\bvide\s+(?:Notification|Act|the)\b/i;
 
 function splitPoints(text, kind) {
   const cuts = new Set([0]);
@@ -170,7 +178,7 @@ function paragraphs(text, kind) {
       push(start, end, 'para');
       continue;
     }
-    if (kind === 'legislation' && SECTION_HEADING.test(body) && !/[.;:]$/.test(body) && body.length <= 200) { push(start, end, 'section'); continue; }
+    if (kind === 'legislation' && SECTION_HEADING.test(body) && !/[.;:]$/.test(body) && body.length <= 200 && !AMENDMENT_NOTE.test(body)) { push(start, end, 'section'); continue; }
     if (kind !== 'book' && isGenericHeading(body)) { push(start, end, 'heading'); continue; }
     push(start, end, 'para');
   }
@@ -301,7 +309,7 @@ function sectionWord(instrumentType, title) {
 }
 
 function paragraphHTML(p, { strong, numbered, word }) {
-  if (p.kind === 'heading') return `<h3 class="doc-heading">${escapeHTML(p.text)}</h3>`;
+  if (p.kind === 'heading') return `<h3 class="doc-heading">${escapeHTML(chapterText(p.text))}</h3>`;
   if (p.kind === 'section') {
     const m = p.text.match(SECTION_HEADING);
     return `<h3 class="doc-heading section-heading"><span class="sec-no">${escapeHTML(`${word} ${m[1]}`)}</span>${escapeHTML(m[2])}</h3>`;
@@ -319,17 +327,34 @@ function paragraphHTML(p, { strong, numbered, word }) {
  * The heading a passage sits under, for a passage shown on its own: the section of an Act it
  * belongs to, the part of a case report (Synopsis, Comments), or the nearest heading.
  */
-function contextFor(paras, firstIndex, { isCase, isLegislation, word }) {
+function contextFor(paras, firstIndex, { isCase, isLegislation, word, sectionHint }) {
   for (let i = firstIndex - 1; i >= 0; i -= 1) {
     const p = paras[i];
     if (isLegislation && p.kind === 'section') {
       const m = p.text.match(SECTION_HEADING);
       return { label: `${word} ${m[1]}`, text: m[2], continued: true };
     }
-    if (p.kind === 'heading') return { label: null, text: p.text, continued: false };
+    if (p.kind === 'heading') {
+      // Some Act texts were indexed without their section numbers: the answer still knows the
+      // section (from the source title), so name it rather than only the chapter.
+      if (isLegislation && sectionHint) return { label: sectionHint, text: chapterText(p.text), continued: false };
+      return { label: null, text: chapterText(p.text), continued: false };
+    }
   }
+  if (isLegislation && sectionHint) return { label: sectionHint, text: '', continued: false };
   if (isCase) return { label: null, text: 'Headnotes', continued: false };
   return null;
+}
+
+/** "CHAPTER IVSHARE CAPITAL" (heading run into its title in the source) → "CHAPTER IV — SHARE CAPITAL". */
+function chapterText(text) {
+  return String(text || '').replace(/\b(CHAPTER|PART)\s+(X{0,3}(?:IX|IV|V?I{0,3}))\s*(?=[A-Z]{3})/, '$1 $2 — ');
+}
+
+/** The provision named in a source title such as "Companies Act 2013, Section 62". */
+function sectionFromTitle(title) {
+  const m = String(title || '').match(/\b(Section|Rule|Regulation|Article|Schedule)\s+([0-9]+[A-Z]*(?:\([0-9a-z]+\))*)/i);
+  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1).toLowerCase()} ${m[2]}` : '';
 }
 
 const PAGE_STYLES = `
@@ -515,6 +540,7 @@ function renderCitationPage(details, options = {}) {
   const typeLabel = doc.instrument_type || sourceTypeLabel(doc.source_table, isBook);
   const title = repairLostCharacters(isBook ? cleanBookTitle(doc.title) : collapse(doc.title)) || 'Source document';
   const word = sectionWord(doc.instrument_type, doc.title);
+  const sectionHint = isLegislation ? sectionFromTitle(options.title) : '';
 
   const citedPositions = findCitedChunks(chunks, options.citedIds, options.highlightText);
   const focusChunk = pickFocusChunk(chunks, citedPositions, options.claim);
@@ -578,7 +604,9 @@ function renderCitationPage(details, options = {}) {
     groups.forEach((group, gi) => {
       if (gi > 0 && group.first > groups[gi - 1].first + groups[gi - 1].items.length) content += '<div class="gap" aria-hidden="true">• • •</div>';
       const startsWithHeading = group.items[0].kind === 'heading' || group.items[0].kind === 'section';
-      const ctx = startsWithHeading ? null : contextFor(paras, group.first, { isCase, isLegislation, word });
+      const hasSection = group.items.some((p) => p.kind === 'section');
+      let ctx = startsWithHeading ? null : contextFor(paras, group.first, { isCase, isLegislation, word, sectionHint });
+      if (!ctx && sectionHint && !hasSection && !startsWithHeading) ctx = { label: sectionHint, text: '', continued: false };
       const page = isBook && group.items[0].page != null ? `<div class="page-label">Page ${escapeHTML(group.items[0].page)}</div>` : '';
       const ctxHTML = ctx ? `<div class="ctx">${ctx.label ? `<span class="ctx-label">${escapeHTML(ctx.label)}</span>` : ''}<span class="ctx-text">${escapeHTML(ctx.text)}</span>${ctx.continued ? '<span class="ctx-more">(continued)</span>' : ''}</div>` : '';
       const strong = gi === focusGroup ? strongFor(group) : null;
@@ -599,7 +627,7 @@ function renderCitationPage(details, options = {}) {
     metaItem('Bench', doc.judge ? String(doc.judge).split('#').map(titleCaseName).filter(Boolean).join(', ') : null),
     metaItem(isCase ? 'Date of judgment' : 'Date', !isLegislation && !isBook ? formatDate(doc.doc_date) : null),
     metaItem('Author', author || null),
-    metaItem(isBook ? 'Topic' : 'Section', sections),
+    metaItem(isBook ? 'Topic' : 'Section', sections || sectionHint || null),
     metaItem('Subject', !isBook && doc.subject && doc.subject !== doc.title ? collapse(doc.subject) : null),
   ].join('');
 

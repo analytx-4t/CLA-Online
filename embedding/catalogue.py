@@ -144,23 +144,41 @@ _AUTHORS = None
 _AUTHORS_MTIME = None
 
 
-def record_author(table, record_id):
-    """The author recorded in the catalogue for one record (articles, expert queries), or None."""
+def _author_text(value):
+    author = _clean(value or "", 160) or ""
+    # Co-authors are joined by a bullet in the source data ("A • B").
+    return re.sub(r"\s*[\u2022\u00b7\ufffd]\s*", ", ", author).strip(" ,")
+
+
+def record_author(table, record_id, file_name=None, title=None):
+    """The author recorded in the catalogue for one record (articles, expert queries), or None.
+    The search index and the catalogue number records differently, so the record's file name
+    (e.g. 2015_112.htm) is the key, then the id, then the exact title."""
     global _AUTHORS, _AUTHORS_MTIME
     data = load()
     if _AUTHORS is None or _AUTHORS_MTIME != _CATALOGUE_MTIME:
         _AUTHORS = {}
         for r in data.get("records", []):
-            author = _clean(r.get("author") or "", 160)
-            if author:
-                _AUTHORS[(str(r.get("t") or "").lower(), str(r.get("id")))] = author
+            author = _author_text(r.get("author"))
+            if not author:
+                continue
+            t = str(r.get("t") or "").lower().rstrip("s")
+            if r.get("file"):
+                _AUTHORS[("file", t, str(r["file"]).lower())] = author
+            _AUTHORS[("id", t, str(r.get("id")))] = author
+            if r.get("title"):
+                _AUTHORS[("title", t, _norm(r["title"]))] = author
         _AUTHORS_MTIME = _CATALOGUE_MTIME
-    table = str(table or "").lower()
-    aliases = {table, table.rstrip("s"), table + "s"}
-    for name in aliases:
-        author = _AUTHORS.get((name, str(record_id)))
-        if author:
-            return author
+    t = str(table or "").lower().rstrip("s")
+    keys = []
+    if file_name:
+        keys.append(("file", t, str(file_name).lower()))
+    if title:
+        keys.append(("title", t, _norm(title)))
+    keys.append(("id", t, str(record_id)))
+    for key in keys:
+        if key in _AUTHORS:
+            return _AUTHORS[key]
     return None
 
 

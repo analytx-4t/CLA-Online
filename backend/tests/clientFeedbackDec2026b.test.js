@@ -117,3 +117,34 @@ test('without the model, a short dependent question is still linked to the last 
   assert.match(result.standaloneQuery, /section 138 a civil issue or a criminal/);
   assert.equal(heuristicFollowUp('What is the procedure for buy-back of shares under section 68 of the Companies Act?', chat), null);
 });
+
+test('Act text indexed without section numbers still names the section and spaces the chapter', () => {
+  const chunks = [
+    same({ id: 'L|1|0', text: 'CHAPTER IVSHARE CAPITAL AND DEBENTURES' }),
+    same({ id: 'L|1|1', text: 'Definitions apply to this Chapter.' }),
+    same({ id: 'L|1|2', text: 'Some other provision about kinds of share capital of a company limited by shares.' }),
+    same({ id: 'L|1|3', text: 'Where at any time, a company having a share capital proposes to increase its subscribed capital by the issue of further shares, such shares shall be offered.' }),
+  ];
+  const html = renderCitationPage(
+    { document: { source_table: 'Legislations', title: 'Companies Act 2013', instrument_type: 'Act' }, chunks },
+    { citedIds: ['L|1|3'], title: 'Companies Act 2013, Section 62' },
+  );
+  assert.match(html, /meta-label">Section<\/span><span class="meta-value">Section 62/);
+  assert.doesNotMatch(html, /IVSHARE/);
+  assert.match(html, /ctx-label">Section 62/);
+});
+
+test('whole-chat download is plain readable text with numbered questions and sources', () => {
+  const { chatToPlainText } = require('../answerExport');
+  const text = chatToPlainText({ title: 'Directors', messages: [
+    { role: 'user', content: 'Can a foreigner be a director?' },
+    { role: 'assistant', content: '## Overview\nYes, **a foreign national** can be a director [1].\n\n- Needs a DIN', metadata: { sources: [{ number: 1, title: 'Companies Act 2013, Section 149' }] } },
+    { role: 'user', content: 'Are you sure?' },
+  ] });
+  assert.match(text, /QUESTION 1\nCan a foreigner be a director\?/);
+  assert.match(text, /QUESTION 2\nAre you sure\?/);
+  assert.match(text, /OVERVIEW/);
+  assert.match(text, /  • Needs a DIN/);
+  assert.match(text, /\[1\] Companies Act 2013, Section 149/);
+  assert.doesNotMatch(text, /\*\*|^#/m);
+});
