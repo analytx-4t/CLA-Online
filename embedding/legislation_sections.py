@@ -96,25 +96,38 @@ def _fold(text):
 
 
 def _heading_patterns(file_name):
-    """[(compiled pattern, number)] for the headings of one file."""
+    """[(compiled pattern, number, short)] for the headings of one file."""
     key = str(file_name or "").strip().lower()
     if key in _patterns:
         return _patterns[key]
     patterns = []
     for number, heading in load_sections().get(key, []):
-        words = [re.escape(w) for w in re.findall(r"[\w'\"]+|[^\w\s]", _fold(heading))]
+        words = re.findall(r"[\w'\"]+|[^\w\s]", _fold(heading))
         if len(words) < 2 and len(heading) < 12:
             continue  # one short word ("Definitions" is fine, "Fees" is not) matches too much
-        body = r"\s*".join(words)
+        body = r"\s*".join(re.escape(w) for w in words)
+        short = len([w for w in words if w[0].isalnum()]) < 4
         # A heading opens a provision: it follows the start of the text, a line break, the end
-        # of the previous provision or a number ("70. "), and is followed by its full stop,
+        # of the previous provision or its number ("70. "), and ends with its full stop and
         # a dash, "(1)" or the first sentence.
         patterns.append((re.compile(
-            r"(?:^|\n|[.;:\]]\s*|\d[A-Z]{0,3}\.\s*|[A-Z]{2,}\s+)\s*(?:\d{0,3}\[)?\s*" + body
-            + r"\s*[.:]?\s*(?:-|\(1\)|\[|\(a\)|[A-Z]|$)", re.IGNORECASE), number))
+            r"(?P<lead>^|\n|[.;:\]]\s*|(?P<num>\d[A-Z]{0,3}\.)\s*|[A-Z]{2,}\s+)\s*(?:\d{0,3}\[)?\s*(?P<h>" + body
+            + r")\s*(?P<end>[.:]\s*(?:-|\(1\)|\[|\(a\)|[A-Z])|-|$)", re.IGNORECASE), number, short))
     numbers = {number for number, _ in load_sections().get(key, [])}
     _patterns[key] = (patterns, numbers)
     return _patterns[key]
+
+
+def _is_heading(match, short):
+    """Rejects a phrase used in a sentence ("... with voting rights. The ..."): a heading
+    starts with a capital, and a short one needs its number before it, a line break before
+    it, or a dash or "(1)" after it."""
+    if not match.group("h")[:1].isupper():
+        return False
+    if not short:
+        return True
+    lead, end = match.group("lead") or "", match.group("end") or ""
+    return bool(match.group("num")) or lead in ("", "\n") or bool(re.search(r"-|\(1\)|\(a\)", end))
 
 
 NUMBERED_RE = re.compile(r"(?:^|\n|[.;:\]]\s)\s*(?:\d{0,3}\[)?(\d{1,3}[A-Z]{0,3})\.\s{0,3}(?:\d{0,3}\[)?\s*[A-Z][a-z]")
@@ -125,12 +138,20 @@ def openings(body, file_name):
     text = _fold(body)
     patterns, numbers = _heading_patterns(file_name)
     found = {}
-    for pattern, number in patterns:
+    for pattern, number, short in patterns:
         for match in pattern.finditer(text):
-            found.setdefault(match.start(), number)
+            if _is_heading(match, short):
+                found.setdefault(match.start("h"), number)
+    # "13. Issue of shares ..." counts only when the provision's own heading follows the
+    # number: a numbered list inside a form ("1. Institutional Investors") does not.
+    heads = {}
+    for number, heading in load_sections().get(str(file_name or "").strip().lower(), []):
+        heads.setdefault(number, []).append(re.findall(r"\w+", _fold(heading).lower())[:2])
     for match in NUMBERED_RE.finditer(text):
-        if match.group(1) in numbers:
-            found.setdefault(match.start(), match.group(1))
+        number = match.group(1)
+        following = re.findall(r"\w+", text[match.end(1):match.end(1) + 80].lower())[:2]
+        if any(h and following[:len(h)] == h for h in heads.get(number, [])):
+            found.setdefault(match.start(), number)
     return sorted(found.items())
 
 
