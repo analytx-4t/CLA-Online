@@ -26,7 +26,7 @@ const { handleAdminRoutes } = require('./adminRoutes');
 const { startDbSyncScheduler } = require('./dbSync/service');
 const { getEvaluationToggle } = require('./settingsStore');
 const { cohereRerank } = require('./cohereReranker');
-const { buildContextBlock, finalizeAnswer, normalizeAnswerStructure } = require('./citations');
+const { buildContextBlock, finalizeAnswer, normalizeAnswerStructure, chunksNeedingProvision, applyProvisionHints } = require('./citations');
 const { rankByAuthority, selectContext, describeRequest, definedTermsAskedAbout, splitInstruments } = require('./legalAuthority');
 const { verifyAnswer } = require('./answerVerifier');
 const { runReasoningAgent, splitAtSources } = require('./reasoningAgent');
@@ -911,6 +911,19 @@ const PYTHON_ACTION_TIMEOUT_MS = 90000;
 
 // Runs one JSON action of embedding/search_documents.py (in a warm search worker) and
 // resolves with its "results".
+// Legislation chunks indexed without their section number get it from the heading that opens
+// the section (legislation_sections.py), so a source reads "Companies Act 2013, Section 68".
+async function addProvisionHints(answer, results) {
+  const items = chunksNeedingProvision(answer, results);
+  if (!items.length) return;
+  try {
+    const hints = await runPythonAction({ action: 'legislation_provisions', items }, { timeoutMs: 15000 });
+    applyProvisionHints(results, hints);
+  } catch (error) {
+    console.warn('[Citations] Provision lookup failed:', error.message);
+  }
+}
+
 function runPythonAction(payload, { timeoutMs = PYTHON_ACTION_TIMEOUT_MS } = {}) {
   return searchWorker.call(payload, { timeoutMs });
 }
@@ -2166,6 +2179,7 @@ What is the penalty for violating this provision?`;
 
             // Keep only the sources the answer cites, rank them by relevance, and renumber
             // the inline markers to match: [1] in the text is source 1 in the list.
+            await addProvisionHints(verification.answer, results);
             const finalized = finalizeAnswer(verification.answer, results);
             answerText = finalized.answer;
             const citedSources = finalized.sources;
@@ -2862,6 +2876,7 @@ What is the penalty for violating this provision?`;
                 const condensed = await condenseIfLong({ answer: normalizeAnswerStructure(parsedResponse.answer), question: activeSessionQuery, generate: checkerModel });
                 const verification = await verifyAnswer({ answer: condensed.answer, results, question: activeSessionQuery, generate: checkerModel });
                 console.log(`[Chat RAG] Citation and currency check: ${JSON.stringify(verification.stats)}`);
+                await addProvisionHints(verification.answer, results);
                 const finalized = finalizeAnswer(verification.answer, results);
                 answerText = finalized.answer;
                 uniqueSources = finalized.sources;

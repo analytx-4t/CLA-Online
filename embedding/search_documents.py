@@ -1026,6 +1026,9 @@ def dispatch(payload):
                                                   payload.get("highlight") or "", payload.get("zoom") or 2.0)}
     if action == "book_phrase_passages":
         return {"results": book_phrase_passages(payload.get("phrases") or [], payload.get("limit") or 6)}
+    if action == "legislation_provisions":
+        import legislation_sections
+        return {"results": legislation_sections.provisions_for(payload.get("items") or [])}
     if action == "locate_book_passage":
         import book_pages
         return {"results": book_pages.locate_passage(payload.get("file_name"), payload.get("page"),

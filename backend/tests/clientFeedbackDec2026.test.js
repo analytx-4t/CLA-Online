@@ -99,3 +99,19 @@ test('an unnumbered chunk cited only beside one section of the same Act joins th
   assert.deepEqual(sources.map((s) => s.title).filter((t) => /Companies Act/.test(t)), ['Companies Act 2013, Section 169']);
   assert.ok(!/\]\s+\[/.test(answer), answer);
 });
+
+test('legislation chunks without numbers are cited by the section their heading lookup found', () => {
+  const { applyProvisionHints, chunksNeedingProvision } = require('../citations');
+  const act = { source_table: 'Legislation', record_id: 187, doc_title: 'Companies Act 2013', file_name: 'Companies_Act_CHAPTER_4.htm' };
+  const chunks = [
+    { ...act, embedding_id: 'Legislation|187|39', chunk_index: 39, chunk_body: '(2) No company shall purchase its own shares unless the buy-back is authorised by its articles and a special resolution has been passed.', backend_relevance_score: 0.7 },
+    { ...act, embedding_id: 'Legislation|187|42', chunk_index: 42, chunk_body: '(6) Where a company proposes to buy-back its own shares it shall file a declaration of solvency with the Registrar.', backend_relevance_score: 0.6 },
+    { ...act, embedding_id: 'Legislation|187|44', chunk_index: 44, chunk_body: '(11) If a company makes any default it shall be punishable. Transfer of certain sums to capital redemption reserve account. (1) Where a company purchases its own shares out of free reserves a sum equal to the nominal value shall be transferred to the capital redemption reserve account.', backend_relevance_score: 0.5 },
+  ];
+  const draft = 'A buy-back needs authority in the articles and a special resolution [1]. A declaration of solvency is filed with the Registrar [2]. Under section 69 the nominal value goes to the capital redemption reserve account [3].';
+  const needed = chunksNeedingProvision(draft, chunks);
+  assert.deepEqual(needed.map((n) => n.chunk_index), [39, 42, 44]);
+  applyProvisionHints(chunks, { 'Legislation|187|39': { start: '68', inside: [] }, 'Legislation|187|42': { start: '68', inside: [] }, 'Legislation|187|44': { start: '68', inside: ['69'] } });
+  const { sources } = finalizeAnswer(draft, chunks);
+  assert.deepEqual(sources.map((s) => s.title).sort(), ['Companies Act 2013, Section 68', 'Companies Act 2013, Section 69']);
+});

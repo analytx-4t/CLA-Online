@@ -121,3 +121,4 @@ books/*.pdf
 # Built on each server (book page text, CLA API catalogue)
 embedding/book_text_cache.json
 embedding/cla_catalogue.json
+embedding/legislation_provision_cache.json

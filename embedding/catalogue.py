@@ -102,6 +102,12 @@ def build():
                     n += 1
             counts[table] = n
             sys.stderr.write(f"[catalogue] {table}: {n}\n")
+        # Section numbers and headings of legislation, for pinpoint citations.
+        try:
+            import legislation_sections
+            sys.stderr.write(f"[catalogue] legislation sections: {legislation_sections.build(api)} files\n")
+        except Exception as error:  # the catalogue itself is still written
+            sys.stderr.write(f"[catalogue] legislation sections not rebuilt: {error}\n")
     finally:
         api.close()
     payload = {"built_at": datetime.now(IST).isoformat(timespec="seconds"), "counts": counts, "records": records}

@@ -130,10 +130,54 @@ function provisionOf(r) {
   if (!r || !isLegislation(r)) return null;
   if (r.provision_ref) return collapseWhitespace(r.provision_ref);
   if (r.pinpoint_provision) return r.pinpoint_provision;
+  const unit = provisionUnit(r.doc_title || r.law_title);
   const body = collapseWhitespace(chunkBody(r)).slice(0, 200);
   const opening = body.match(/^(?:\[?\s*)?(\d{1,3}[A-Z]{0,3})\s*\.\s*(?:\[|\(|[A-Z“"])/);
-  if (!opening) return null;
-  return `${provisionUnit(r.doc_title || r.law_title)} ${opening[1]}`;
+  if (opening) return `${unit} ${opening[1]}`;
+  // Recovered from the provision's heading (legislation_sections.py): the chunk lies wholly
+  // inside one provision. One that runs into the next is settled by the answer's wording.
+  if (r.provision_start && !(r.provision_inside || []).length) return `${unit} ${r.provision_start}`;
+  return null;
+}
+
+// The provisions a chunk spans, from its heading lookup: where it starts and any that open in it.
+function provisionCandidates(r) {
+  const unit = provisionUnit(r.doc_title || r.law_title);
+  return [r.provision_start, ...(r.provision_inside || [])].filter(Boolean).map((n) => `${unit} ${n}`);
+}
+
+/**
+ * The cited legislation chunks that carry no provision number, for the heading lookup.
+ * @returns {Array<{id, record_id, chunk_index, file_name, body}>}
+ */
+function chunksNeedingProvision(answerText, results = []) {
+  const cited = new Set();
+  MARKER_RUN_RE.lastIndex = 0;
+  let match;
+  while ((match = MARKER_RUN_RE.exec(String(answerText || ''))) !== null) {
+    for (const n of numbersInMarkerRun(match[0])) cited.add(n - 1);
+  }
+  return [...cited].map((idx) => results[idx]).filter((r) => r && isLegislation(r) && !provisionOf(r) && !r.provision_start)
+    .map((r) => ({
+      id: r.embedding_id || r.id,
+      record_id: r.record_id,
+      chunk_index: Number.isFinite(Number(r.chunk_index)) ? Number(r.chunk_index) : Number(String(r.embedding_id || '').split('|').pop()),
+      file_name: r.file_name,
+      body: chunkBody(r),
+    }))
+    .filter((item) => item.id && item.file_name && Number.isFinite(item.chunk_index));
+}
+
+/** Copies the heading lookup's answer onto the results ({id: {start, inside}}). */
+function applyProvisionHints(results = [], hints = {}) {
+  if (!hints || typeof hints !== 'object') return results;
+  for (const r of results) {
+    const hint = r && hints[r.embedding_id || r.id];
+    if (!hint) continue;
+    r.provision_start = hint.start || null;
+    r.provision_inside = Array.isArray(hint.inside) ? hint.inside : [];
+  }
+  return results;
 }
 
 // Chunks of the same document (or the same book page, or the same provision of an Act) are
@@ -168,10 +212,30 @@ function pinpointFromSentences(chunks, markerPlan, answer) {
     if (named.size !== 1) continue;
     const provision = [...named][0];
     const number = provision.split(' ')[1];
+    const candidates = provisionCandidates(chunks[idx]);
+    if (candidates.length) {
+      const chosen = candidates.find((c) => c.split(' ')[1] === number);
+      if (chosen) chunks[idx] = { ...chunks[idx], pinpoint_provision: chosen };
+      continue;
+    }
     const body = chunkBody(chunks[idx]);
     const numbered = /(?:^|\s)(?:section|regulation|rule)\s+\d|^\s*\d{1,3}[A-Z]{0,3}\s*\./i.test(body);
     if (numbered && !new RegExp(`(?:^|[^0-9])${number}(?![0-9])`).test(body)) continue;
     chunks[idx] = { ...chunks[idx], pinpoint_provision: provision };
+  }
+
+  // A chunk that runs from one provision into the next and was not settled by the wording is
+  // cited for both ("Sections 68 and 69").
+  for (let idx = 0; idx < chunks.length; idx += 1) {
+    const r = chunks[idx];
+    if (!r || provisionOf(r)) continue;
+    const candidates = provisionCandidates(r);
+    if (candidates.length === 1) chunks[idx] = { ...r, pinpoint_provision: candidates[0] };
+    else if (candidates.length > 1) {
+      const unit = candidates[0].split(' ')[0];
+      const numbers = candidates.map((c) => c.split(' ')[1]);
+      chunks[idx] = { ...r, pinpoint_provision: `${unit}s ${numbers.slice(0, -1).join(', ')} and ${numbers[numbers.length - 1]}` };
+    }
   }
 
   // A chunk still without a provision that is only ever cited alongside one provision of the
@@ -765,6 +829,8 @@ module.exports = {
   formatContextPassage,
   isBookResult,
   provisionOf,
+  chunksNeedingProvision,
+  applyProvisionHints,
   bookSourceTitle,
   documentKey,
   normalizeAnswerStructure,
