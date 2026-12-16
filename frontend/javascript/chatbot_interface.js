@@ -151,7 +151,9 @@
   }
 
   function renderMarkdown(markdown) {
-    const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
+    // Answers saved before Dec 2026 can still carry research weight tags ("[Statute]", "[Rules]").
+    const cleaned = String(markdown || '').replace(/[ \t]*\[(?:primary|binding|persuasive|secondary|notification|circular|commentary|book|article|case\s*law|legislation|statute|regulations?|rules?|expert\s+query|master\s+direction|press\s+release|authoritative|guidance)\b[^\]\d\n]{0,40}\](?!\()/gi, '');
+    const lines = cleaned.replace(/\r\n?/g, '\n').split('\n');
     const out = [];
     let para = [];
     let list = null; // { type: 'ul'|'ol', items: [] }
