@@ -674,6 +674,30 @@
     }
   }
 
+  // Answers saved before sources were numbered carry no numbers (and repeat the same document):
+  // list each document once and number it in order.
+  function numberSources(list) {
+    if (!Array.isArray(list)) return [];
+    if (list.every((s) => s && s.number != null)) return list;
+    const seen = new Set();
+    const out = [];
+    for (const s of list) {
+      if (!s) continue;
+      const key = s.number != null ? `n${s.number}` : [s.source_table, s.record_id, s.file_name, s.page_number, s.title].join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+    }
+    const used = new Set(out.filter((s) => s.number != null).map((s) => Number(s.number)));
+    let next = 1;
+    return out.map((s) => {
+      if (s.number != null) return s;
+      while (used.has(next)) next += 1;
+      used.add(next);
+      return { ...s, number: next };
+    });
+  }
+
   function fromServer(m) {
     const meta = m.metadata || {};
     return {
@@ -681,7 +705,7 @@
       role: m.role === 'assistant' ? 'assistant' : 'user',
       content: m.content || '',
       created_at: m.created_at,
-      sources: Array.isArray(meta.sources) ? meta.sources : [],
+      sources: numberSources(meta.sources),
       suggestions: Array.isArray(meta.suggestions) ? meta.suggestions : (Array.isArray(meta.follow_up_questions) ? meta.follow_up_questions : []),
       noAnswer: meta.no_answer || null,
       feedback: meta.feedback ? meta.feedback.rating : null,

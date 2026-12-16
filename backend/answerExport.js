@@ -66,6 +66,11 @@ function answerBlocks(markdown) {
   return blocks;
 }
 
+// Answers saved before sources were numbered: number them in order so no "[undefined]" is printed.
+function numbered(sources) {
+  return (Array.isArray(sources) ? sources : []).filter(Boolean).map((s, i) => (s.number != null ? s : { ...s, number: i + 1 }));
+}
+
 function sourceLine(source) {
   const parts = [source.title || 'Source'];
   if (source.is_book) {
@@ -117,7 +122,7 @@ function documentXml({ question, answer, sources, exportedAt }) {
   }
   if (sources && sources.length) {
     parts.push(paragraphXml([{ text: 'Sources' }], { size: 28, keepBold: true, spacingAfter: 100 }));
-    for (const source of sources) {
+    for (const source of numbered(sources)) {
       parts.push(paragraphXml([{ text: `[${source.number}]  ` , bold: true }, { text: sourceLine(source) }], { indent: 560, size: 22 }));
     }
   }
@@ -166,7 +171,7 @@ function answerToPrintHtml({ question, answer, sources, exportedAt = new Date().
     else body.push(`<p${DISCLAIMER_RE.test(block.text) ? ' class="note"' : ''}>${inlineHtml(block.text)}</p>`);
   }
   closeList();
-  const sourceItems = (sources || []).map((s) => `<li><span class="n">[${s.number}]</span> ${escapeHtml(sourceLine(s))}</li>`).join('');
+  const sourceItems = numbered(sources).map((s) => `<li><span class="n">[${s.number}]</span> ${escapeHtml(sourceLine(s))}</li>`).join('');
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>CLA Online — Research note</title>
 <style>
 @page { size: A4; margin: 22mm 20mm; }
@@ -227,7 +232,7 @@ function chatToPlainText({ title, messages, exportedAt = new Date().toLocaleStri
     const sources = (msg.metadata && msg.metadata.sources) || [];
     if (sources.length) {
       out.push('Sources');
-      sources.forEach((source, i) => out.push(`  [${source.number || i + 1}] ${sourceLine(source)}`));
+      numbered(sources).forEach((source) => out.push(`  [${source.number}] ${sourceLine(source)}`));
       out.push('');
     }
   }
