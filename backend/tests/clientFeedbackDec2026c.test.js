@@ -191,3 +191,15 @@ test('a section heading run into the end of the paragraph before it ("... notifi
   const heads = paras.filter((p) => p.kind === 'section').map((p) => p.heading && p.heading.number);
   assert.deepEqual(heads, ['1', '2']);
 });
+
+test('a no-answer reply saved before the change is shown and downloaded without its first two lines', () => {
+  const { stripNoAnswerLead, TIP } = require('../noAnswer');
+  const old = "I couldn't find authority on this in the CLA database.\n\nI searched statutes, rules and regulations, case law and Dr. K R Chandratre’s books.\n\nYou could try asking: [What articles were published in December?](#ask)\n\n" + TIP;
+  assert.equal(stripNoAnswerLead(old), `You could try asking: [What articles were published in December?](#ask)\n\n${TIP}`);
+  assert.equal(stripNoAnswerLead('I could not find authority on this in the CLAOnline database. Please try rephrasing or narrowing your question.'), TIP);
+  const answer = 'Section 62 requires a special resolution [1].';
+  assert.equal(stripNoAnswerLead(answer), answer, 'an ordinary answer is untouched');
+  const text = chatToPlainText({ title: 't', messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: old, metadata: { sources: [] } }] });
+  assert.doesNotMatch(text, /couldn't find|I searched|\(#ask\)/);
+  assert.match(text, /You could try asking: What articles were published in December\?/);
+});

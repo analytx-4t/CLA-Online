@@ -748,10 +748,25 @@
     });
   }
 
+  // A reply that found nothing shows only the suggested question and the tip: the client asked
+  // that "I couldn't find authority ..." and the list of what was searched not be shown, also in
+  // replies saved before (mirrors stripNoAnswerLead in backend/noAnswer.js).
+  const NO_ANSWER_TIP = 'Tip: naming the statute, the regulation or the type of transaction usually helps.';
+  function stripNoAnswerLead(text) {
+    const t = String(text || '');
+    if (!/could(?:n['’]t| not) find (?:any )?authority/i.test(t) || t.length > 1200) return t;
+    const out = t
+      .replace(/^[ \t]*I could(?:n['’]t| not) find (?:any )?authority[^\n]*\n?/gim, '')
+      .replace(/^[ \t]*I searched [^\n]*\n?/gim, '')
+      .replace(/^\s+/, '')
+      .replace(/\n{3,}/g, '\n\n');
+    return out.trim() || NO_ANSWER_TIP;
+  }
+
   function fromServer(m) {
     const meta = m.metadata || {};
     const assistant = m.role === 'assistant';
-    const shown = assistant ? renumberByAppearance(withCurrentDisclaimer(m.content || ''), numberSources(meta.sources)) : { content: m.content || '', sources: [] };
+    const shown = assistant ? renumberByAppearance(withCurrentDisclaimer(stripNoAnswerLead(m.content || '')), numberSources(meta.sources)) : { content: m.content || '', sources: [] };
     return {
       id: m.message_id,
       role: assistant ? 'assistant' : 'user',
@@ -1227,7 +1242,7 @@
       state.messages[index] = {
         id: finalBody.message_id || null,
         role: 'assistant',
-        content: finalBody.answer,
+        content: stripNoAnswerLead(finalBody.answer),
         sources: finalBody.sources || [],
         suggestions: finalBody.follow_up_questions || finalBody.suggestions || [],
         noAnswer: finalBody.no_answer || null,

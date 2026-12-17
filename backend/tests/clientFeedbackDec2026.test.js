@@ -44,17 +44,18 @@ test('books are cited with their author', () => {
   assert.equal(bookSourceTitle({ doc_title: 'Legal Doctrines & Principles', author: 'Dr. K R Chandratre' }), 'Publication by Dr. K R Chandratre titled “Legal Doctrines & Principles”');
 });
 
-test('the no-answer reply says what was searched, offers a clickable rephrasing and a tip', async () => {
+test('the no-answer reply offers a clickable rephrasing and a tip, without "couldn\'t find" or what was searched', async () => {
   const reply = await buildNoAnswerReply({
     question: 'what about the thing with the shares',
     generate: async () => ({ content: '"What approvals does the Companies Act, 2013 require for a transfer of shares in a private company?"' }),
     instruments: ['Companies Act, 2013'],
   });
-  assert.ok(reply.answer.startsWith("I couldn't find authority on this in the CLA database."));
-  assert.match(reply.answer, /I searched .*Companies Act, 2013/);
+  // Client, 2026-12-17: no "I couldn't find authority ..." line and no list of what was searched.
+  assert.ok(reply.answer.startsWith('You could try asking: [What approvals'));
+  assert.doesNotMatch(reply.answer, /could(?:n't| not) find|I searched/i);
   assert.match(reply.answer, /You could try asking: \[What approvals .*\?\]\(#ask\)/);
   assert.match(reply.answer, /Tip: naming the statute/);
-  assert.ok(isNoAnswer(reply.answer));
+  assert.match(reply.no_answer.searched, /Companies Act, 2013/);
   assert.equal(cleanSuggestion('same question?', 'same question?'), null);
 });
 

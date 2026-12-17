@@ -8,13 +8,16 @@
 
 const JSZip = require('jszip');
 const { withCurrentDisclaimer, renumberByAppearance } = require('./citations');
+const { stripNoAnswerLead } = require('./noAnswer');
 
 const FONT = 'Times New Roman';
 const DISCLAIMER_RE = /not legal advice|does not constitute legal advice/i;
 
 // An answer saved earlier: sources numbered in the order the text cites them, current disclaimer.
 function current(answer, sources) {
-  return renumberByAppearance(withCurrentDisclaimer(answer), numbered(sources));
+  // A suggested question is a link in the chat ([question](#ask)); on paper it is plain text.
+  const text = stripNoAnswerLead(answer).replace(/\[([^\]\n]{3,300})\]\(#ask\)/g, '$1');
+  return renumberByAppearance(withCurrentDisclaimer(text), numbered(sources));
 }
 
 function escapeXml(text) {
