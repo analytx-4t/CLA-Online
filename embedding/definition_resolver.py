@@ -26,6 +26,7 @@ from search_documents import (
     describe_db_chunk,
     embed_query,
     get_pinecone_db_index,
+    parallel_map,
 )
 
 LEGISLATION_TABLE = "Legislation"
@@ -391,6 +392,13 @@ def with_definitions(results, terms, primary_act=None, other_instruments=None):
     The chain of definitions comes from the primary instrument. Where the question engages
     other instruments that define the same root term ("control" under the Companies Act and
     under the Takeover Regulations), their definition of that term is added as well."""
+    return place_definitions(results, resolve_all_definitions(terms, primary_act, other_instruments))
+
+
+def resolve_all_definitions(terms, primary_act=None, other_instruments=None):
+    """The definitions with_definitions() places: the chain from the primary instrument, then the
+    root term's definition in each other instrument. Needs no search results, so it can run
+    while the search does."""
     definitions = resolve_definitions(terms, primary_act)
     if terms and other_instruments:
         seen_titles = {d["doc_title"] for d in definitions}
@@ -402,6 +410,11 @@ def with_definitions(results, terms, primary_act=None, other_instruments=None):
                     seen_titles.add(definition["doc_title"])
                     definition["definition_depth"] = len(definitions)
                     definitions.append(definition)
+    return definitions
+
+
+def place_definitions(results, definitions):
+    """Definitions first, then the results that no definition already covers."""
     covered = {chunk_id for d in definitions for chunk_id in d.get("covers_chunk_ids", [])}
     return definitions + [r for r in results if str(r.get("embedding_id")) not in covered]
 
@@ -423,15 +436,20 @@ def expand_passages(ids):
         if f"{parts[0]}|{parts[1]}|{position + 1}" not in selected:
             next_positions.setdefault(parts[1], set()).add(position)
 
-    expanded = {}
-    for record_id, positions in next_positions.items():
+    def read(item):
+        record_id, positions = item
         numeric_id = _as_int(record_id)
         wanted = sorted({p for position in positions for p in (position, position + 1)})
-        res = index.query(
+        return index.query(
             vector=_PROBE_VECTOR, top_k=len(wanted), include_metadata=True,
             filter={"source_table": {"$eq": LEGISLATION_TABLE},
                     "record_id": {"$eq": numeric_id if numeric_id is not None else record_id},
                     "chunk_index": {"$in": wanted}})
+
+    # One read per file, made concurrently.
+    items = list(next_positions.items())
+    expanded = {}
+    for (record_id, positions), res in zip(items, parallel_map(read, items)):
         bodies = {}
         for match in res.matches or []:
             doc = describe_db_chunk(match.id, match.metadata)

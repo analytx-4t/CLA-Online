@@ -14,6 +14,10 @@ import os
 import re
 import json
 import sys
+import time
+import inspect
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from urllib.parse import quote
 from dotenv import load_dotenv
 from pinecone import Pinecone
@@ -38,7 +42,25 @@ _openai_client = None
 _pc_client = None
 _pinecone_db_index = None
 _pinecone_books_index = None
-_embed_cache = {}
+
+
+class _BoundedCache(dict):
+    """The embedding cache of a long-lived worker: oldest entries go once it is full."""
+
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+
+    def __setitem__(self, key, value):
+        if key not in self and len(self) >= self.limit:
+            try:
+                del self[next(iter(self))]
+            except (StopIteration, KeyError, RuntimeError):
+                pass
+        super().__setitem__(key, value)
+
+
+_embed_cache = _BoundedCache(int(os.getenv("EMBED_CACHE_ENTRIES", "1500")))
 
 
 def get_openai_client():
@@ -103,7 +125,102 @@ def _open_index(name):
         host = pc.describe_index(name).host
         hosts[name] = host
         _write_index_hosts(hosts)
-    return pc.Index(host=host)
+    return _TimedIndex(pc.Index(host=host))
+
+
+# ---------- LATENCY: TIMEOUTS, RETRIES AND PARALLEL QUERIES ----------
+#
+# None of this changes what a search returns: the same queries are sent and their results are
+# merged in the same order. It only stops one slow network call from holding up a question.
+
+# A Pinecone query normally takes 0.25-2 s. One that has not answered in this long is stalled
+# (a dead pooled connection) and is sent again; the repeat returns the same matches.
+PINECONE_QUERY_TIMEOUT_S = float(os.getenv("PINECONE_QUERY_TIMEOUT_S", "12"))
+PINECONE_QUERY_ATTEMPTS = 2
+
+
+class _TimedIndex:
+    """A Pinecone index whose queries have a timeout and are retried once. Everything else is
+    passed through to the client's own index object."""
+
+    def __init__(self, index):
+        self._index = index
+        try:
+            params = inspect.signature(index.query).parameters
+        except (TypeError, ValueError):
+            params = {}
+        # Pinecone 10 takes `timeout`; older clients take `_request_timeout`.
+        self._timeout_kw = "timeout" if "timeout" in params else ("_request_timeout" if "_request_timeout" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) else None)
+
+    def query(self, **kwargs):
+        if self._timeout_kw and self._timeout_kw not in kwargs:
+            kwargs[self._timeout_kw] = PINECONE_QUERY_TIMEOUT_S
+        last_error = RuntimeError("Pinecone query was not sent.")
+        for attempt in range(PINECONE_QUERY_ATTEMPTS):
+            try:
+                return self._index.query(**kwargs)
+            except TypeError:
+                if not self._timeout_kw or self._timeout_kw not in kwargs:
+                    raise
+                # This client version does not take the timeout argument: query without it.
+                kwargs.pop(self._timeout_kw, None)
+                self._timeout_kw = None
+                return self._index.query(**kwargs)
+            except Exception as e:  # timeouts and dropped connections: the query is sent again
+                last_error = e
+                if attempt + 1 < PINECONE_QUERY_ATTEMPTS:
+                    sys.stderr.write(f"[Pinecone] Query failed ({type(e).__name__}: {str(e)[:160]}); retrying.\n")
+        raise last_error
+
+    def __getattr__(self, name):
+        return getattr(self._index, name)
+
+
+# Independent Pinecone queries of one search run side by side on these pools. A parallel_map
+# called on a first-level thread uses the second pool; one called on a second-level thread runs
+# inline. No thread ever waits on work queued behind itself, so the pools cannot deadlock.
+_IO_THREADS = int(os.getenv("SEARCH_IO_THREADS", "24"))
+_IO_POOLS = [
+    ThreadPoolExecutor(max_workers=_IO_THREADS, thread_name_prefix="search-io"),
+    ThreadPoolExecutor(max_workers=_IO_THREADS, thread_name_prefix="search-io-nested"),
+]
+_io_local = threading.local()
+
+
+def parallel_map(fn, items):
+    """[fn(item) for item in items], with the calls made concurrently. Results come back in the
+    order of `items`, and an exception is raised as the sequential loop would raise it."""
+    items = list(items)
+    depth = getattr(_io_local, "depth", 0)
+    if len(items) <= 1 or depth >= len(_IO_POOLS):
+        return [fn(item) for item in items]
+
+    def run(item):
+        _io_local.depth = depth + 1
+        try:
+            return fn(item)
+        finally:
+            _io_local.depth = 0
+
+    futures = [_IO_POOLS[depth].submit(run, item) for item in items]
+    return [future.result() for future in futures]
+
+
+def run_in_background(fn, *args):
+    """Starts fn(*args) on the first-level pool and returns its Future (call .result() later).
+    For use by a request thread only, under the same nesting rule as parallel_map."""
+    if getattr(_io_local, "depth", 0) != 0:
+        raise RuntimeError("run_in_background is for request threads only.")
+
+    def run():
+        _io_local.depth = 1
+        try:
+            return fn(*args)
+        finally:
+            _io_local.depth = 0
+
+    return _IO_POOLS[0].submit(run)
 
 
 def get_pinecone_db_index():
@@ -291,6 +408,44 @@ def describe_db_chunk(vector_id, meta):
 
 # ---------- EMBEDDING UTILITY ----------
 
+# Measured on the production server (2026-12-17): the embeddings API answers in about 1 s at
+# the median, but one call in five takes 4-12 s and some 35 s or more, and every search waits on
+# one. A call that has not answered after EMBED_HEDGE_AFTER_S is therefore sent again alongside
+# (a "hedged" request) and whichever answers first is used. Both return the embedding of the same
+# text, so the search is unchanged; only the wait is cut.
+EMBED_HEDGE_AFTER_S = float(os.getenv("EMBED_HEDGE_AFTER_S", "1.5"))
+EMBED_MAX_ATTEMPTS = int(os.getenv("EMBED_MAX_ATTEMPTS", "3"))
+EMBED_CALL_TIMEOUT_S = float(os.getenv("EMBED_CALL_TIMEOUT_S", "30"))
+_EMBED_POOL = ThreadPoolExecutor(max_workers=int(os.getenv("EMBED_THREADS", "12")), thread_name_prefix="embed")
+
+
+def create_embeddings(texts):
+    """Embeddings of `texts`, in order, with hedged requests (see above). Raises the last error
+    when every attempt fails."""
+    texts = list(texts)
+    client = get_openai_client().with_options(max_retries=0, timeout=EMBED_CALL_TIMEOUT_S)
+
+    def call():
+        result = client.embeddings.create(model=EMBEDDING_MODEL, input=texts, dimensions=EMBEDDING_DIMENSIONS)
+        return [item.embedding for item in result.data]
+
+    pending = {_EMBED_POOL.submit(call)}
+    attempts, last_error = 1, None
+    while pending:
+        # Wait for an answer; past the hedge delay, send the request again (up to the attempt cap).
+        done, pending = wait(pending, timeout=EMBED_HEDGE_AFTER_S * attempts if attempts < EMBED_MAX_ATTEMPTS else None,
+                             return_when=FIRST_COMPLETED)
+        for future in done:
+            try:
+                return future.result()
+            except Exception as e:
+                last_error = e
+        if attempts < EMBED_MAX_ATTEMPTS and (not done or not pending):
+            attempts += 1
+            pending.add(_EMBED_POOL.submit(call))
+    raise last_error or RuntimeError("Embedding request failed.")
+
+
 def embed_query(query_text):
     """Generate query embedding using text-embedding-3-small (1536 dims). Safely returns None on error."""
     cleaned_query = str(query_text or '').strip()[:8000]
@@ -300,13 +455,7 @@ def embed_query(query_text):
         return _embed_cache[cleaned_query]
 
     try:
-        client = get_openai_client()
-        result = client.embeddings.create(
-            model=EMBEDDING_MODEL,
-            input=[cleaned_query],
-            dimensions=EMBEDDING_DIMENSIONS
-        )
-        vec = result.data[0].embedding
+        vec = create_embeddings([cleaned_query])[0]
         _embed_cache[cleaned_query] = vec
         return vec
     except Exception as e:
@@ -325,9 +474,8 @@ def embed_queries(texts):
     if not pending:
         return
     try:
-        result = get_openai_client().embeddings.create(model=EMBEDDING_MODEL, input=pending, dimensions=EMBEDDING_DIMENSIONS)
-        for text, item in zip(pending, result.data):
-            _embed_cache[text] = item.embedding
+        for text, vector in zip(pending, create_embeddings(pending)):
+            _embed_cache[text] = vector
     except Exception as e:
         sys.stderr.write(f"[Embedding Error] Batch embedding failed ({e}); falling back to single calls.\n")
 
@@ -612,6 +760,10 @@ def dual_retrieval(query_text, top_k_db=15, top_k_books=8, source_filter=None, i
     primary_texts = [t for t in dict.fromkeys([str(primary_query or "").strip()[:2000], str(query_text or "").strip()]) if t]
     embed_queries(search_queries + (primary_texts if unrestricted else []))
 
+    # The searches below are independent of one another, so they run concurrently; their hits
+    # are put together in the order the searches are listed, exactly as when they ran one by one.
+    should_search_books = unrestricted or sf.startswith("!") or any(k in sf.lower() for k in ["pinecone", "book", "cla"])
+    db_searches, book_searches = [], []
     for sub_q in search_queries:
         if not sub_q or not sub_q.strip():
             continue
@@ -621,14 +773,11 @@ def dual_retrieval(query_text, top_k_db=15, top_k_books=8, source_filter=None, i
             continue
 
         # 1. Search Structured Legal DB (cla-online-db)
-        db_hits = search_pinecone_db(q_vec, top_k=top_k_db, source_filter=source_filter)
-        all_db_chunks.extend(db_hits)
+        db_searches.append((q_vec, top_k_db, source_filter))
 
         # 2. Search Books & Publications (cla-online)
-        should_search_books = unrestricted or sf.startswith("!") or any(k in sf.lower() for k in ["pinecone", "book", "cla"])
         if should_search_books:
-            books_hits = search_pinecone_books(q_vec, top_k=top_k_books)
-            all_books_chunks.extend(books_hits)
+            book_searches.append(q_vec)
 
     # 3. Primary law, searched on its own
     if unrestricted:
@@ -636,8 +785,20 @@ def dual_retrieval(query_text, top_k_db=15, top_k_books=8, source_filter=None, i
             p_vec = embed_query(text)
             if p_vec is None:
                 continue
-            all_db_chunks.extend(search_pinecone_db(p_vec, top_k=PRIMARY_LAW_TOP_K, source_filter="Legislation"))
-            all_db_chunks.extend(search_pinecone_db(p_vec, top_k=PRIMARY_LAW_TOP_K, source_filter=["Notifications", "Circular"]))
+            db_searches.append((p_vec, PRIMARY_LAW_TOP_K, "Legislation"))
+            db_searches.append((p_vec, PRIMARY_LAW_TOP_K, ["Notifications", "Circular"]))
+
+    tasks = [("db", s) for s in db_searches] + [("books", v) for v in book_searches]
+
+    def run_search(task):
+        kind, spec = task
+        if kind == "books":
+            return search_pinecone_books(spec, top_k=top_k_books)
+        vector, k, table_filter = spec
+        return search_pinecone_db(vector, top_k=k, source_filter=table_filter)
+
+    for (kind, _), hits in zip(tasks, parallel_map(run_search, tasks)):
+        (all_books_chunks if kind == "books" else all_db_chunks).extend(hits)
 
     # Deduplicate chunks by embedding_id or text fingerprint
     seen_ids = set()
@@ -689,19 +850,16 @@ def run_tool_searches(searches):
     queries = [str(s.get("query") or "").strip()[:2000] for s in searches]
     embed_queries([q for q in queries if q])
 
-    batches = []
-    for search, query in zip(searches, queries):
+    def run_one(pair):
+        search, query = pair
         if not query:
-            batches.append([])
-            continue
+            return []
         top_k = max(1, min(int(search.get("top_k") or TOOL_SEARCH_DEFAULT_TOP_K), TOOL_SEARCH_MAX_TOP_K))
         vector = embed_query(query)
         if vector is None:
-            batches.append([])
-            continue
+            return []
         if search.get("tool") == "books":
-            batches.append(search_pinecone_books(vector, top_k=top_k))
-            continue
+            return search_pinecone_books(vector, top_k=top_k)
         tables = [str(t) for t in (search.get("tables") or []) if t]
         fetch_k = max(top_k, TOOL_SEARCH_DB_FETCH_K)
         hits = search_pinecone_db(vector, top_k=fetch_k, source_filter=tables or None)[:top_k]
@@ -710,8 +868,10 @@ def run_tool_searches(searches):
             hits = stitch_primary_passages(hits)
         except Exception as e:
             sys.stderr.write(f"[Tool Search] Provisions left as indexed ({e}).\n")
-        batches.append(hits)
-    return batches
+        return hits
+
+    # The searches of one batch are independent: they run concurrently, results in request order.
+    return parallel_map(run_one, list(zip(searches, queries)))
 
 
 # ---------- CATALOGUE PASSAGES ----------
@@ -1058,6 +1218,15 @@ def dispatch(payload):
     inferred_sections = payload.get("inferred_sections", [])
     primary_act = payload.get("primary_act", None)
 
+    from definition_resolver import place_definitions, resolve_all_definitions, stitch_primary_passages
+    from instrument_retrieval import named_instruments, with_governing_instruments
+    # The statutory definitions do not depend on the search results (only their placement
+    # does), so they are read while the search runs.
+    defined_terms = payload.get("defined_terms") or []
+    definitions_future = run_in_background(
+        resolve_all_definitions, defined_terms, primary_act, named_instruments(None, payload.get("keywords"))
+    ) if defined_terms else None
+
     results = dual_retrieval(
         query_text=query,
         top_k_db=top_k,
@@ -1067,8 +1236,6 @@ def dispatch(payload):
         primary_act=primary_act,
         primary_query=payload.get("primary_query")
     )
-    from definition_resolver import stitch_primary_passages, with_definitions
-    from instrument_retrieval import named_instruments, with_governing_instruments
     if not source_filter:
         results = with_governing_instruments(
             results, get_pinecone_db_index(), primary_act, payload.get("keywords"),
@@ -1078,11 +1245,9 @@ def dispatch(payload):
         results = stitch_primary_passages(results)
     except Exception as e:
         sys.stderr.write(f"[Stitch] Provisions left as indexed ({e}).\n")
-    defined_terms = payload.get("defined_terms") or []
-    if defined_terms:
+    if definitions_future is not None:
         try:
-            results = with_definitions(results, defined_terms, primary_act,
-                                       named_instruments(None, payload.get("keywords")))
+            results = place_definitions(results, definitions_future.result())
         except Exception as e:
             sys.stderr.write(f"[Definitions] Not resolved ({e}).\n")
     return {"results": results}

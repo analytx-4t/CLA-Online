@@ -854,6 +854,8 @@ async function performPrioritizedLegalSearch(retrievalQuery, originalQuestion = 
 
   console.log(`[Prioritized Search] Keyword-focused query: "${normKeywordQuery.slice(0, 200)}..."`);
 
+  const timing = {};
+  let stepStartedAt = Date.now();
   let candidateChunks = [];
   try {
     const rawRes = await runPythonSearch(normKeywordQuery, 60, true, null, inferredSections, primaryAct, {
@@ -866,6 +868,7 @@ async function performPrioritizedLegalSearch(retrievalQuery, originalQuestion = 
   } catch (err) {
     console.error('[Prioritized Search] Candidate retrieval failed:', err.message);
   }
+  timing.searchMs = Date.now() - stepStartedAt;
 
   const pinnedDefinitions = candidateChunks.filter((c) => c.pinned);
   const searchedChunks = candidateChunks.filter((c) => !c.pinned);
@@ -876,9 +879,11 @@ async function performPrioritizedLegalSearch(retrievalQuery, originalQuestion = 
   // provision outranks a general article on the topic.
   const rerankHints = [primaryAct, ...(analysisKeywords || []).slice(0, RERANK_KEYWORD_COUNT)].filter(Boolean);
   const rerankQuery = rerankHints.length ? `${targetQuestion} (${rerankHints.join('; ')})` : targetQuestion;
+  stepStartedAt = Date.now();
   const rerankedResults = searchedChunks.length > 0
     ? await rerankSearchResults(rerankQuery, searchedChunks, 60)
     : [];
+  timing.rerankMs = Date.now() - stepStartedAt;
   const hasCohereScores = rerankedResults.some((r) => Number.isFinite(r.cohere_relevance_score));
 
   const authorityContext = {
@@ -887,14 +892,16 @@ async function performPrioritizedLegalSearch(retrievalQuery, originalQuestion = 
     question: originalQuestion || retrievalQuery,
   };
   const ranked = rankByAuthority([...pinnedDefinitions, ...rerankedResults], authorityContext);
+  stepStartedAt = Date.now();
   const usableBooks = await findUsableBooks(ranked);
+  timing.bookCheckMs = Date.now() - stepStartedAt;
   const { context, stats } = selectContext(ranked, {
     usableBooks,
     relevanceIsCalibrated: hasCohereScores,
     historical: describeRequest(authorityContext).historical,
   });
 
-  console.log(`[Prioritized Search] ${candidateChunks.length} candidates -> ${context.length} passages for the answer. ${JSON.stringify(stats)}`);
+  console.log(`[Prioritized Search] ${candidateChunks.length} candidates -> ${context.length} passages for the answer. ${JSON.stringify(stats)} timing ${JSON.stringify(timing)}`);
 
   const combinedResults = context;
   // Attach object properties to array for backwards compatibility
@@ -1887,7 +1894,7 @@ async function startServer() {
             const reasoningTimeMs = Date.now() - reasoningStartedAt;
             const reasoningTrace = reasoning?.trace || null;
             if (reasoningTrace) {
-              console.log(`[Reasoning Agent] ${reasoningTrace.provider}/${reasoningTrace.model}: ${reasoningTrace.rounds} turns, ${reasoningTrace.searches.length} searches, ${reasoningTrace.passages} passages, ${reasoningTimeMs} ms, usage ${JSON.stringify(reasoningTrace.usage)}`);
+              console.log(`[Reasoning Agent] ${reasoningTrace.provider}/${reasoningTrace.model}: ${reasoningTrace.rounds} turns, ${reasoningTrace.searches.length} searches, ${reasoningTrace.passages} passages, ${reasoningTimeMs} ms, usage ${JSON.stringify(reasoningTrace.usage)}, turns ${JSON.stringify(reasoningTrace.turns || [])}`);
             }
 
             serverLogs.push({
@@ -2233,13 +2240,14 @@ What is the penalty for violating this provision?`;
               .map(r => r.chunk_text || r.content || r.text || '')
               .filter(context => context && context.trim());
 
-            const goldenDataset = db.collection('golden_dataset');
-            const goldenRecord = await goldenDataset.findOne({ question });
-            const currentDatasetVersion = await getCurrentGoldenDatasetVersion(db);
-
             let evaluation = { status: 'pending' };
 
             const runEvaluationAndPersist = async () => {
+              // Read here, not before the answer is sent: only the evaluation uses them.
+              const [goldenRecord, currentDatasetVersion] = await Promise.all([
+                db.collection('golden_dataset').findOne({ question }),
+                getCurrentGoldenDatasetVersion(db),
+              ]);
               const evaluationStartedAt = Date.now();
               let evaluationTimeMs = 0;
               let evaluationStatus = 'completed';

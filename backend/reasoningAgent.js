@@ -376,7 +376,7 @@ function defaultGenerate(request) {
 }
 
 function addUsage(total, usage = {}) {
-  for (const key of ['input_tokens', 'output_tokens', 'reasoning_tokens']) {
+  for (const key of ['input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_tokens']) {
     if (Number.isFinite(usage[key])) total[key] = (total[key] || 0) + usage[key];
   }
 }
@@ -457,6 +457,8 @@ async function runReasoningAgent({
     finishReason: null,
     forcedFinalTurn: false,
     timeMs: 0,
+    // Per turn: time in the model call and in the searches it asked for (latency monitoring).
+    turns: [],
   };
 
   let answerRequested = false;
@@ -472,6 +474,7 @@ async function runReasoningAgent({
     }
 
     const callBudget = Math.max(deadline - now(), 0) + CALL_GRACE_MS;
+    const turnStartedAt = now();
     const response = await withTimeout(generate({
       systemPrompt,
       // A snapshot: the conversation keeps growing after this call returns.
@@ -485,8 +488,12 @@ async function runReasoningAgent({
       // The answer is streamed to the reader as it is written. A turn that ends in tool calls
       // instead of an answer is discarded by the caller (onTextDelta(null) resets the stream).
       onTextDelta: onTextDelta || undefined,
+      // Every question shares the system prompt and tools: one cache key keeps them in one prompt cache.
+      promptCacheKey: 'cla-reasoning-agent',
     }), callBudget, 'Reasoning Agent model call');
 
+    const turn = { modelMs: now() - turnStartedAt, searchMs: 0, searches: 0 };
+    trace.turns.push(turn);
     trace.rounds += 1;
     trace.model = response?.model || trace.model;
     trace.provider = response?.provider || trace.provider;
@@ -517,12 +524,15 @@ async function runReasoningAgent({
       const runnable = planned.filter((p) => p.request);
       let batches = [];
       if (runnable.length) {
+        const searchStartedAt = now();
         try {
           batches = await search(runnable.map((p) => p.request));
         } catch (error) {
           console.warn(`[Reasoning Agent] Search failed: ${error.message}`);
           batches = runnable.map(() => null);
         }
+        turn.searchMs = now() - searchStartedAt;
+        turn.searches = runnable.length;
       }
 
       let batchIndex = 0;

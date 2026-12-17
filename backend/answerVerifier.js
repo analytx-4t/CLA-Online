@@ -304,7 +304,14 @@ function applyVerification(answer, verdicts, results = []) {
     const remove = isRemoval(item) && !tooManyRemovals && !protectedClaims.has(claim.id);
     if (remove) {
       rebuilt += answer.slice(cursor, claim.start);
-      cursor = claim.end + restOfSentenceLength(answer.slice(claim.end));
+      // A marker run takes in the white space after it. A line break there belongs to the next
+      // paragraph or heading, so it stays when the sentence goes.
+      const gap = (String(claim.markerRun || '').match(/\s+$/) || [''])[0];
+      let claimEnd = gap.includes('\n') ? claim.end - gap.length : claim.end;
+      // A claim that fills its whole line (a list item) takes that line's own break with it.
+      const wholeLine = claim.start === 0 || answer[claim.start - 1] === '\n';
+      if (wholeLine && claimEnd < claim.end) claimEnd += gap.indexOf('\n') + 1;
+      cursor = claimEnd + restOfSentenceLength(answer.slice(claimEnd));
       stats.removed += 1;
       stats.removedSentences.push({ verdict, sentence: claim.sentence.slice(0, 300) });
       continue;

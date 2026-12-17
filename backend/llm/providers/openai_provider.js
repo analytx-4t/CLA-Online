@@ -99,6 +99,7 @@ class OpenAIProvider extends BaseLLMProvider {
       traceId,
       requestContext,
       onTextDelta,
+      promptCacheKey,
     } = request;
 
     const model = modelOverride || this.model;
@@ -121,6 +122,7 @@ class OpenAIProvider extends BaseLLMProvider {
         traceId,
         requestContext,
         onTextDelta,
+        promptCacheKey,
       });
     } catch (error) {
       if (error?.status === 401) {
@@ -161,6 +163,8 @@ class OpenAIProvider extends BaseLLMProvider {
         output_tokens: response?.usage?.output_tokens ?? null,
         total_tokens: response?.usage?.total_tokens ?? null,
         reasoning_tokens: response?.usage?.output_tokens_details?.reasoning_tokens ?? null,
+        // Input served from OpenAI's prompt cache (faster and cheaper; the output is unaffected).
+        cached_tokens: response?.usage?.input_tokens_details?.cached_tokens ?? null,
       },
     };
   }

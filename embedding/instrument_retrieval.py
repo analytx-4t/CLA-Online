@@ -22,7 +22,8 @@ from datetime import date
 
 from definition_resolver import LEGISLATION_TABLE, _instrument_unit, title_match
 from keyword_scan import opens_provision, provision_numbers, rank_chunks
-from search_documents import _PROBE_VECTOR, _as_int, as_search_result, describe_db_chunk, embed_queries, embed_query
+from search_documents import (_PROBE_VECTOR, _as_int, as_search_result, describe_db_chunk, embed_queries, embed_query,
+                              parallel_map)
 
 MAX_INSTRUMENTS = 4
 MAX_RECORDS_PER_INSTRUMENT = 3     # an Act can be stored as several files (one per chapter)
@@ -74,16 +75,25 @@ def find_instrument_records(index, instruments, seed_results):
 
     for result in seed_results:
         consider(result)
-    for name in instruments:
-        if records[name]:
-            continue
+
+    # Title lookups for the instruments the seed results did not cover. A lookup's hits can only
+    # add records to an instrument that has none yet, so the lookups are made together and their
+    # hits considered in instrument order, as when they ran one by one.
+    lookups = [name for name in instruments if not records[name]]
+
+    def title_lookup(name):
         vector = embed_query(name)
         if vector is None:
-            continue
+            return []
         res = index.query(vector=vector, top_k=TITLE_LOOKUP_TOP_K, include_metadata=True,
                           filter={"source_table": {"$eq": LEGISLATION_TABLE}})
-        for match in res.matches or []:
-            consider(describe_db_chunk(match.id, match.metadata))
+        return [describe_db_chunk(match.id, match.metadata) for match in (res.matches or [])]
+
+    for name, docs in zip(lookups, parallel_map(title_lookup, lookups)):
+        if records[name]:
+            continue  # an earlier lookup's hits already found this instrument's files
+        for doc in docs:
+            consider(doc)
     return {name: ids for name, ids in records.items() if ids}
 
 
@@ -127,28 +137,39 @@ def focus_on_instruments(index, instruments, query_texts, seed_results, question
     embed_queries(list(instruments) + list(query_texts))
     records = find_instrument_records(index, instruments, seed_results)
     vectors = [v for v in (embed_query(text) for text in query_texts if text) if v is not None]
-    results = []
     scanned = 0
     lexical_query = keyword_query(question or (query_texts[0] if query_texts else ""), keywords)
+    # Every lookup is listed in the order the loop used to make them; they run concurrently and
+    # their passages are joined in that same order.
+    lookups = []
     for name, record_ids in records.items():
         for record_id in record_ids:
             if scanned < KEYWORD_SCAN_RECORDS:
                 scanned += 1
-                results.extend(keyword_hits(index, name, record_id, lexical_query, provisions or []))
-            numeric_id = _as_int(record_id)
+                lookups.append(("keyword", name, record_id, None))
             for vector in vectors:
-                res = index.query(
-                    vector=vector, top_k=CHUNKS_PER_RECORD, include_metadata=True,
-                    filter={"source_table": {"$eq": LEGISLATION_TABLE},
-                            "record_id": {"$eq": numeric_id if numeric_id is not None else record_id}})
-                for match in res.matches or []:
-                    doc = describe_db_chunk(match.id, match.metadata)
-                    if doc.get("amendment_history"):
-                        continue
-                    result = as_search_result(doc, match.score)
-                    result["governing_instrument"] = name
-                    results.append(result)
-    return results
+                lookups.append(("vector", name, record_id, vector))
+
+    def run_lookup(lookup):
+        kind, name, record_id, vector = lookup
+        if kind == "keyword":
+            return keyword_hits(index, name, record_id, lexical_query, provisions or [])
+        numeric_id = _as_int(record_id)
+        res = index.query(
+            vector=vector, top_k=CHUNKS_PER_RECORD, include_metadata=True,
+            filter={"source_table": {"$eq": LEGISLATION_TABLE},
+                    "record_id": {"$eq": numeric_id if numeric_id is not None else record_id}})
+        found = []
+        for match in res.matches or []:
+            doc = describe_db_chunk(match.id, match.metadata)
+            if doc.get("amendment_history"):
+                continue
+            result = as_search_result(doc, match.score)
+            result["governing_instrument"] = name
+            found.append(result)
+        return found
+
+    return [result for found in parallel_map(run_lookup, lookups) for result in found]
 
 
 def _doc_date_key(result):
@@ -161,13 +182,18 @@ def latest_amendments(index, instruments):
         return []
     queries = {name: f"{name} (Amendment) - in the said regulations, shall be substituted" for name in instruments}
     embed_queries(list(queries.values()))
-    results = []
-    for name, query in queries.items():
-        vector = embed_query(query)
+    def lookup(item):
+        vector = embed_query(item[1])
         if vector is None:
+            return None
+        return index.query(vector=vector, top_k=AMENDMENT_LOOKUP_TOP_K, include_metadata=True,
+                           filter={"source_table": {"$eq": NOTIFICATION_TABLE}})
+
+    items = list(queries.items())
+    results = []
+    for (name, _), res in zip(items, parallel_map(lookup, items)):
+        if res is None:
             continue
-        res = index.query(vector=vector, top_k=AMENDMENT_LOOKUP_TOP_K, include_metadata=True,
-                          filter={"source_table": {"$eq": NOTIFICATION_TABLE}})
         by_record = {}
         for match in res.matches or []:
             doc = describe_db_chunk(match.id, match.metadata)
@@ -198,8 +224,12 @@ def with_governing_instruments(results, index, primary_act, keywords, query_text
         return results
     provisions = provision_numbers(list(inferred_sections or []) + list(keywords or []))
     try:
-        extra = focus_on_instruments(index, instruments, query_texts, results, question, keywords, provisions)
-        extra += latest_amendments(index, instruments)
+        # The two lookups are independent: run them together, join them in the same order.
+        focused, amendments = parallel_map(lambda run: run(), [
+            lambda: focus_on_instruments(index, instruments, query_texts, results, question, keywords, provisions),
+            lambda: latest_amendments(index, instruments),
+        ])
+        extra = focused + amendments
     except Exception as e:
         sys.stderr.write(f"[Instrument Focus] Skipped ({e}).\n")
         return results

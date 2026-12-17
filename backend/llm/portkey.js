@@ -373,6 +373,8 @@ function lastUserText(input) {
  * side (store: false); the encrypted reasoning items are returned instead, so the caller can
  * pass them back on the next turn of a tool-using conversation.
  */
+let promptCacheKeySupported = true;
+
 async function executeResponseDirect({
   provider = 'openai',
   model,
@@ -386,10 +388,12 @@ async function executeResponseDirect({
   traceId,
   requestContext,
   onTextDelta,
+  promptCacheKey,
 }) {
   if (provider !== 'openai') {
     throw new Error(`The Responses API is used for OpenAI models only (got provider "${provider}").`);
   }
+  const cacheKey = promptCacheKey && promptCacheKeySupported ? String(promptCacheKey).slice(0, 64) : null;
   const lf = await getLogfire();
   const portkeyModel = getPortkeyModel(provider, model);
   const { metadata: requestContextMetadata, traceId: requestContextTraceId } = buildPortkeyRequestContextOptions(
@@ -438,19 +442,31 @@ async function executeResponseDirect({
               ...(reasoningModel ? { reasoning: { effort }, include: ['reasoning.encrypted_content'] } : {}),
               max_output_tokens: maxOutputTokens,
               store: false,
+              // Requests sharing the long system prompt are routed to the same prompt cache.
+              ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
             };
             const streaming = typeof onTextDelta === 'function';
             const finish = (result) => (streaming ? consumeResponseStream(result, onTextDelta) : result);
-            return routeCall(
+            const send = (requestBody) => routeCall(
               async () => finish(await portkey.responses.create(
-                { model: portkeyModel, ...body, ...(streaming ? { stream: true } : {}) },
+                { model: portkeyModel, ...requestBody, ...(streaming ? { stream: true } : {}) },
                 {
                   ...(requestContextTraceId ? { traceId: requestContextTraceId } : {}),
                   metadata: buildPortkeyMetadata(requestContextMetadata),
                 }
               )),
-              async () => finish(await getDirectClient(provider).responses.create({ model, ...body, ...(streaming ? { stream: true } : {}) }))
+              async () => finish(await getDirectClient(provider).responses.create({ model, ...requestBody, ...(streaming ? { stream: true } : {}) }))
             );
+            try {
+              return await send(body);
+            } catch (error) {
+              // An API that does not know prompt_cache_key: send the call again without it.
+              if (!cacheKey || !/prompt_cache_key/i.test(String(error?.message || ''))) throw error;
+              promptCacheKeySupported = false;
+              console.warn('[LLM] prompt_cache_key was rejected; sending Responses API calls without it.');
+              const { prompt_cache_key: _omit, ...withoutKey } = body;
+              return send(withoutKey);
+            }
           },
         },
         { metadata: requestMetadata }
