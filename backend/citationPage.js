@@ -130,7 +130,7 @@ const SECTION_HEAD_INLINE = /(?<=[.:;]\s|^)(?=\d{1,3}[A-Z]{0,4}\.\s+[A-Z][^\n.]{
 // from reading as one. Captures: 1 = the heading, 2 = what follows it.
 const RUN_IN_HEADING_RE = /(?<=^|[.:;]["”’)\]]?\s+|\]\s*)((?:\d{1,2}\[){0,2}\d{1,3}[A-Z]{0,3}\.\s*(?:\d{1,2}\[)?[A-Z][A-Za-z’'&,()\- ]{2,110}?(?:\.|:-|\.-|:—|\.—))\s+(?=[A-Z(“"]|\d{1,3}\.\s|\d{1,2}\[\(?\d)/g;
 // Sub-sections "(2) The application money ...", provisos and explanations start new paragraphs.
-const SUBSECTION_INLINE = /(?<=[.:;]["”’)\]]?\s)(?=\(\d{1,3}[A-Z]?\)\s+\S)|(?<=[.:;]\s)(?=(?:\d{1,2}\[)?(?:Provided(?: further| also)? that|Explanation\s*[.:\-–—]|Illustrations?\s*[.:\-–—]))/g;
+const SUBSECTION_INLINE = /(?<=[.:;]["”’)\]]?\s)(?=(?:\d{1,2}\[)?\(\d{1,3}[A-Z]?\)\s+\S)|(?<=[.:;]\s)(?=(?:\d{1,2}\[)?(?:Provided(?: further| also)? that|Explanation\s*[.:\-–—]|Illustrations?\s*[.:\-–—]))/g;
 const SECTION_HEADING = /^(\d{1,3}[A-Z]{0,4})\.\s*((?:\d{1,2}\[)?[^\s\d(].{1,200})$/;
 
 /** "3[14. Private placement." → "14. Private placement" (footnote number and closing stop dropped). */
@@ -657,7 +657,7 @@ function renderCitationPage(details, options = {}) {
     const claimTokens = supportTokens(claims.join(' '));
     const ranked = candidates
       .map((i) => ({ i, score: claimTokens.size ? supportScore(claimTokens, supportTokens(paras[i].text)) : 0 }))
-      .sort((a, b) => b.score - a.score || Number(paras[b.i].cited) - Number(paras[a.i].cited) || a.i - b.i);
+      .sort((a, b) => Number(paras[b.i].cited && b.score > 0) - Number(paras[a.i].cited && a.score > 0) || b.score - a.score || a.i - b.i);
     const best = ranked[0].score > 0 ? ranked[0].i : (candidates.find((i) => paras[i].cited) ?? candidates[0]);
     rangesAt.set(best, lexicalSpans(paras[best].text, claims, { minShared: 1, minPrecision: 0.15, max: 1 }));
     shown = [best];

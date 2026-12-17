@@ -35,7 +35,7 @@ Rules:
 3. Leave out what the claim does not use: lead-in words ("For the purposes of ...", "a company shall"), cross-references, lists of items the claim does not mention, and provisos the claim does not rely on.
 
 Example. Claim: "The offer must stay open for at least fifteen days and at most thirty days." Paragraph: "(i) the offer shall be made by notice specifying the number of shares offered and limiting a time not being less than fifteen days and not exceeding thirty days from the date of the offer within which the offer, if not accepted, shall be deemed to have been declined;" Spans: "limiting a time not being less than fifteen days and not exceeding thirty days from the date of the offer".
-4. If a claim draws on nothing in the paragraphs (for example it is the answer's own reasoning), give no span for it.
+4. A claim that describes a provision or draws a conclusion from it (for example that a route needs no resolution, or that an exception does not apply) relies on the words that set out that route, rule or exception: mark those. Give no span only when the claim takes nothing at all from the paragraphs.
 5. At most 4 spans per claim.
 
 Reply with JSON only, no prose and no code fence:
