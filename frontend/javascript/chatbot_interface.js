@@ -131,7 +131,57 @@
   // Markdown (escaped first; only the markup below is produced)
   // ---------------------------------------------------------------------------
 
-  const DISCLAIMER_RE = /not legal advice/i;
+  const DISCLAIMER_RE = /not legal advice|does not constitute legal advice/i;
+  const DISCLAIMER_TEXT = 'The information provided by CLAonline is for legal research purposes only and does not constitute legal advice. Users should verify all content against the relevant primary sources before relying on it.';
+  const DISCLAIMER_LINE_RE = /^[ \t>*_]*[^\n]{0,80}\b(?:not legal advice|does not constitute legal advice)\b[^\n]*$/gim;
+
+  // Answers saved earlier carry the old disclaimer wording: the current one replaces it.
+  function withCurrentDisclaimer(text) {
+    const original = String(text || '');
+    if (!DISCLAIMER_RE.test(original)) return original;
+    const body = original.replace(DISCLAIMER_LINE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+    return body ? `${body}\n\n${DISCLAIMER_TEXT}` : original;
+  }
+
+  // Answers saved before Dec 2026 numbered their sources by relevance ([3] could come first):
+  // number them in the order the text first cites them, as new answers are.
+  function renumberByAppearance(content, sources) {
+    const list = Array.isArray(sources) ? sources.filter(Boolean) : [];
+    const text = String(content || '');
+    if (!list.length || list.some((s) => s.number == null)) return { content: text, sources: list };
+    const known = new Set(list.map((s) => Number(s.number)));
+    const order = [];
+    for (const m of text.matchAll(/\[(\d{1,2})\](?!\()/g)) {
+      const n = Number(m[1]);
+      if (known.has(n) && !order.includes(n)) order.push(n);
+    }
+    list.forEach((s) => { if (!order.includes(Number(s.number))) order.push(Number(s.number)); });
+    if (order.every((n, i) => n === i + 1)) return { content: text, sources: list };
+    const map = new Map(order.map((n, i) => [n, i + 1]));
+    const renumbered = text
+      .replace(/\[(\d{1,2})\](?!\()/g, (all, d) => (map.has(Number(d)) ? `[${map.get(Number(d))}]` : all))
+      .replace(/\[\d{1,2}\](?:[ \t]*\[\d{1,2}\])+/g, (run) => [...new Set(run.match(/\d{1,2}/g).map(Number))].sort((a, b) => a - b).map((n) => `[${n}]`).join(''));
+    return { content: renumbered, sources: list.map((s) => ({ ...s, number: map.get(Number(s.number)) })).sort((a, b) => a.number - b.number) };
+  }
+
+  // A suggested question is sent as the reader's own message, so it must be in the reader's
+  // voice: "Would you like the titles ...?" becomes "Can you give me the titles ...?"; one that
+  // asks the reader for a fact ("Is your company listed?") is left out. (Same rules as the server.)
+  function toUserVoice(question) {
+    const q = String(question || '').replace(/\s+/g, ' ').replace(/^["'“‘]+|["'”’]+$/g, '').trim();
+    if (!q) return null;
+    const mine = (t) => t.replace(/\byour\b/gi, 'my').replace(/\byours\b/gi, 'mine').replace(/\byourself\b/gi, 'myself');
+    const ask = (t) => `${t.replace(/[?.!]+$/, '').trim()}?`;
+    let m;
+    if ((m = q.match(/^(?:would|do|did) you (?:like|want|wish) me to (.+)$/i)) || (m = q.match(/^(?:shall|should|can|may) I (.+)$/i))) return ask(`Can you ${mine(m[1])}`);
+    if ((m = q.match(/^(?:would|do) you (?:like|want|wish) to (?:know|understand|learn|find out) (.+)$/i))) return ask(`Can you tell me ${mine(m[1])}`);
+    if ((m = q.match(/^(?:would|do) you (?:like|want|wish) to (?:see|view|get|have|receive|look at|review) (.+)$/i))) return ask(`Can you show me ${mine(m[1])}`);
+    if ((m = q.match(/^(?:would|do) you (?:like|want|wish) to (\w+) (.+)$/i))) return ask(`Can you help me ${m[1].toLowerCase()} ${mine(m[2])}`);
+    if ((m = q.match(/^(?:would|do) you (?:like|want|need) (.+)$/i))) return ask(`Can you give me ${mine(m[1])}`);
+    if (/^(?:is|are|was|were|does|do|did|has|have|had|will)\s+your\b/i.test(q) || /^(?:are|were|have|had|did|do)\s+you\b/i.test(q)) return null;
+    if (/^(?:what|which|how|when|where|who)\b[^?]*\byour\b/i.test(q) && !/\b(?:can|could|would) you\b/i.test(q)) return null;
+    return q;
+  }
 
   function inline(text) {
     let s = escapeHtml(text);
@@ -700,13 +750,15 @@
 
   function fromServer(m) {
     const meta = m.metadata || {};
+    const assistant = m.role === 'assistant';
+    const shown = assistant ? renumberByAppearance(withCurrentDisclaimer(m.content || ''), numberSources(meta.sources)) : { content: m.content || '', sources: [] };
     return {
       id: m.message_id,
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: m.content || '',
+      role: assistant ? 'assistant' : 'user',
+      content: shown.content,
       created_at: m.created_at,
-      sources: numberSources(meta.sources),
-      suggestions: Array.isArray(meta.suggestions) ? meta.suggestions : (Array.isArray(meta.follow_up_questions) ? meta.follow_up_questions : []),
+      sources: shown.sources,
+      suggestions: (Array.isArray(meta.suggestions) ? meta.suggestions : (Array.isArray(meta.follow_up_questions) ? meta.follow_up_questions : [])).map(toUserVoice).filter(Boolean),
       noAnswer: meta.no_answer || null,
       feedback: meta.feedback ? meta.feedback.rating : null,
       error: Boolean(meta.error),
@@ -765,7 +817,7 @@
       </div>`;
     }
     const sources = m.sources || [];
-    const suggestions = (m.suggestions || []).filter((q) => typeof q === 'string' && q.trim()).slice(0, 3);
+    const suggestions = (m.suggestions || []).filter((q) => typeof q === 'string' && q.trim()).map(toUserVoice).filter(Boolean).slice(0, 3);
     const sourcesHtml = sources.length ? `<div class="sources${sources.length <= 4 ? ' open' : ''}">
         <button type="button" class="sources-toggle" data-act="toggle-sources">${ICONS.chevron}<span>${sources.length} source${sources.length === 1 ? '' : 's'}</span></button>
         <ol class="source-list">${sources.map((s) => `<li><button type="button" class="source-item" data-source="${s.number}">
@@ -859,9 +911,19 @@
       const range = document.createRange();
       range.setStart(block, 0);
       range.setEndBefore(button);
-      const text = range.toString().replace(/\s+/g, ' ').trim();
-      const sentences = text.split(/(?<=[.?!])\s+(?=[A-Z(“"])/);
-      return (sentences[sentences.length - 1] || text).replace(/[\s\d]+$/, '').slice(-320).trim();
+      // The text up to this marker, without the citation markers (their numbers are not words).
+      const fragment = range.cloneContents();
+      fragment.querySelectorAll('.cite').forEach((cite) => cite.remove());
+      const text = fragment.textContent.replace(/\s+/g, ' ').replace(/\s+([.,;:])/g, '$1').trim();
+      const sentences = text.split(/(?<=[.?!])\s+(?=[A-Z(“"])/).map((x) => x.trim()).filter(Boolean);
+      let claim = (sentences[sentences.length - 1] || text).slice(-320).trim();
+      // "It does not require ..." leans on the sentence before it: send both, so the source page
+      // can find the words the point rests on.
+      const previous = sentences[sentences.length - 2];
+      if (previous && (claim.length < 70 || /^(?:it|its|this|that|these|those|such|they|their|the (?:provision|rule|section|same))\b/i.test(claim))) {
+        claim = `${previous.slice(-240)} ${claim}`;
+      }
+      return claim;
     } catch (_) {
       return '';
     }
@@ -1030,7 +1092,7 @@
     }
     const session = state.current;
     const userMsg = { role: 'user', content: question, created_at: new Date().toISOString() };
-    const pending = { role: 'assistant', pending: true, status: STAGE_TEXT.queued, stage: 0, draft: '' };
+    const pending = { role: 'assistant', pending: true, status: STAGE_TEXT.queued, stage: 0, draft: '', notes: [], noteAt: -1 };
     state.messages.push(userMsg, pending);
     const userIndex = state.messages.length - 2;
     const index = state.messages.length - 1;
@@ -1049,6 +1111,28 @@
       updateMessage(index);
       scrollToBottom(false);
     };
+    // The loading line names what is being researched for this question ("Looking at Section 62
+    // of the Companies Act 2013…"), moving on every few seconds as the research reads more.
+    const showStatus = (text) => {
+      pending.status = text;
+      const node = el.thread.querySelector(`.msg[data-index="${index}"] .status-text`);
+      if (node && node.textContent !== text) {
+        node.textContent = text;
+        node.classList.remove('turn');
+        void node.offsetWidth; // restart the fade-in
+        node.classList.add('turn');
+      }
+    };
+    const nextNote = () => {
+      if (pending.draft || !pending.notes.length) return;
+      if (pending.noteAt < pending.notes.length - 1) pending.noteAt += 1;
+      // Round again through the latest lines only, not back to the first ones.
+      else if (pending.notes.length > 1) pending.noteAt = Math.max(0, pending.notes.length - 3);
+      else return;
+      const note = String(pending.notes[pending.noteAt] || '').trim();
+      showStatus(/[…”"]$/.test(note) ? note : `${note.replace(/\.+$/, '')}…`);
+    };
+    const ticker = setInterval(() => { if (state.messages[index] === pending) nextNote(); }, 2600);
 
     try {
       const res = await fetch(`${API}/api/ask`, {
@@ -1097,8 +1181,16 @@
                 renderSidebar();
               }
             } else if (event === 'progress') {
-              pending.status = /^Researching the law ·/.test(payload.message || '') ? payload.message : (STAGE_TEXT[payload.stage] || payload.message || pending.status);
               pending.stage = Math.max(pending.stage, Math.min(4, Number(payload.stageIndex) || 0));
+              const fresh = (Array.isArray(payload.notes) ? payload.notes : []).filter((n) => typeof n === 'string' && n && !pending.notes.includes(n));
+              if (fresh.length) {
+                const firstFresh = pending.notes.length;
+                pending.notes.push(...fresh);
+                // A new line about what is being read now is shown at once.
+                if (!pending.draft) { pending.noteAt = firstFresh - 1; nextNote(); }
+              } else if (!pending.notes.length && !pending.draft) {
+                pending.status = STAGE_TEXT[payload.stage] || payload.message || pending.status;
+              }
               if (!draftFrame) draftFrame = requestAnimationFrame(renderDraft);
             } else if (event === 'delta') {
               if (payload.reset) pending.draft = '';
@@ -1120,6 +1212,7 @@
       streamError = error;
     }
     if (draftFrame) cancelAnimationFrame(draftFrame);
+    clearInterval(ticker);
 
     // The connection dropped before the answer arrived: the server still saves it, so wait
     // for it to appear in the chat.
@@ -1207,13 +1300,29 @@
     return best;
   }
 
-  function sourceUrl(source, claim, embed) {
+  // Every sentence of an answer that cites source `number`: what the source page highlights when
+  // the source is opened from the list rather than from one citation.
+  function claimsCiting(msgIndex, number) {
+    const msgNode = el.thread.querySelector(`.msg[data-index="${msgIndex}"]`);
+    if (!msgNode) return [];
+    const seen = new Set();
+    return [...msgNode.querySelectorAll(`.answer .cite[data-n="${number}"]`)]
+      .map(claimFor)
+      .filter((c) => c && !seen.has(c) && seen.add(c))
+      .slice(0, 8);
+  }
+
+  function sourceUrl(source, claim, embed, claims) {
     const theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-    const passage = bestPassage(source, claim);
+    const all = claim ? [claim] : (claims || []);
+    const passage = bestPassage(source, all.join(' '));
     const passageText = String(passage.text || passage.excerpt || source.excerpt || '');
+    // One sentence per line: the source page highlights the words each one relies on.
+    const claimParam = all.map((c) => c.replace(/\s+/g, ' ').slice(0, 400)).join('\n').slice(0, 2400);
     if (source.is_book) {
       const params = new URLSearchParams({ file: source.file_name || source.filename || '', page: String(source.page_number || source.page_no || 1) });
-      if (passageText) params.set('q', passageText.slice(0, 700));
+      if (passageText) params.set('q', passageText.slice(0, 1600));
+      if (claimParam) params.set('claim', claimParam);
       params.set('theme', theme);
       if (embed) params.set('embed', '1');
       return `${API}/api/book-view?${params.toString()}`;
@@ -1224,7 +1333,7 @@
     const ids = (source.passages || []).map((p) => p.embedding_id).filter(Boolean);
     if (ids.length) params.set('ids', ids.join(','));
     if (passageText) params.set('highlight', passageText.slice(0, 600));
-    if (claim) params.set('claim', claim.slice(0, 320));
+    if (claimParam) params.set('claim', claimParam);
     if (source.title) params.set('title', String(source.title).slice(0, 200));
     if (source.author) params.set('author', String(source.author).slice(0, 120));
     params.set('theme', theme);
@@ -1248,9 +1357,10 @@
     el.panelTitle.textContent = source.title || 'Source';
     el.panelClaim.hidden = !claim;
     el.panelClaim.innerHTML = claim ? `<b>Cited for</b>${escapeHtml(claim)}` : '';
-    el.panelOpenTab.href = sourceUrl(source, claim, false);
+    const claims = claim ? [] : claimsCiting(msgIndex, number);
+    el.panelOpenTab.href = sourceUrl(source, claim, false, claims);
     el.panelLoading.hidden = false;
-    el.panelFrame.src = sourceUrl(source, claim, true);
+    el.panelFrame.src = sourceUrl(source, claim, true, claims);
     el.panel.hidden = false;
     document.documentElement.classList.add('panel-open');
     requestAnimationFrame(layoutQnav);

@@ -24,6 +24,7 @@
 const fs = require('fs');
 const path = require('path');
 const { answerToDocx, answerToPrintHtml, exportFileName, chatToPlainText } = require('./answerExport');
+const { extractSupportSpans, rangesToPhrases, lexicalSpans, claimsFrom } = require('./highlightSpans');
 
 const ATTACHMENTS_ENABLED = String(process.env.ATTACHMENTS_ENABLED || 'false').toLowerCase() === 'true';
 // How far a reader may page away from the cited page in the book viewer.
@@ -165,7 +166,7 @@ function bookViewHtml({ book, fileName, excerpt, query, embed, theme }) {
   .where .label { font:700 11px/1.4 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
   .where .chapter { font:italic 15px/1.45 "Times New Roman", Times, serif; color:var(--muted); margin:3px 0 8px; }
   .where .heading { font:700 15px/1.4 Inter, system-ui, sans-serif; margin:2px 0 0; }
-  .passage { background:var(--card); border-left:4px solid var(--mark); border-radius:0 10px 10px 0; padding:12px 14px; margin-top:12px; }
+  .passage { background:var(--card); border-left:3px solid var(--line); border-radius:0 10px 10px 0; padding:12px 14px; margin-top:12px; }
   .passage .page { font:700 11px/1 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin-bottom:10px; }
   .crop { display:block; width:100%; height:auto; border-radius:4px; background:#fff; user-select:none; -webkit-user-drag:none; pointer-events:none; ${dark ? 'filter:brightness(.92);' : ''} }
   .crop + .crop { margin-top:10px; border-top:1px dashed var(--line); padding-top:10px; }
@@ -184,10 +185,10 @@ function bookViewHtml({ book, fileName, excerpt, query, embed, theme }) {
     ${ex.heading ? `<div class="label">Heading</div><div class="heading">${escapeHtml(ex.heading)}</div>` : ''}
   </div>` : ''}
   <section class="passage">
-    ${pageText ? `<div class="page">${escapeHtml(pageText)} · Passage cited in the answer</div>` : ''}
+    ${pageText ? `<div class="page">${escapeHtml(pageText)}</div>` : ''}
     ${passage}
   </section>
-  <p class="note">Only the passage cited in the answer is shown.</p>
+  <p class="note">${ex.precise ? 'Only the paragraphs the answer draws on are shown; the words it relies on are highlighted.' : 'Only the passage cited in the answer is shown.'}</p>
 </main>
 </body></html>`;
 }
@@ -199,7 +200,7 @@ function bookViewHtml({ book, fileName, excerpt, query, embed, theme }) {
 /**
  * @returns {Promise<boolean>} true when the request was handled here
  */
-async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonAction }) {
+async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonAction, highlightModels = () => [] }) {
   const method = req.method;
   try {
     if (pathname === '/api/app-config' && method === 'GET') {
@@ -364,7 +365,7 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
       const fileName = params.get('file') || '';
       const book = bookEntry(fileName);
       const total = book ? book.pages : null;
-      const query = (params.get('q') || '').slice(0, 900);
+      const query = (params.get('q') || '').slice(0, 1600);
 
       if (pathname === '/api/book-view') {
         const page = Math.max(1, parseInt(params.get('page') || '1', 10) || 1);
@@ -373,11 +374,22 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
           res.end('Too many book passages opened. Please try again later.');
           return true;
         }
-        const key = `excerpt|${fileName}|${page}|${query}`;
+        // The words of the passage the answer relies on: the page then shows the paragraph(s)
+        // holding them, with only those words highlighted.
+        const claim = (params.get('claim') || '').slice(0, 4000);
+        let marks = [];
+        let fallbackMarks = [];
+        if (claim && query) {
+          const spans = await extractSupportSpans({ claims: claim, paragraphs: [query], models: highlightModels() });
+          marks = rangesToPhrases(query, spans.ranges[0]);
+          // If the model's words are only a heading or the running head, the closest clauses.
+          fallbackMarks = rangesToPhrases(query, lexicalSpans(query, claimsFrom(claim), { minShared: 2, minPrecision: 0.2, max: 2 }));
+        }
+        const key = `excerpt|${fileName}|${page}|${query}|${marks.join('|')}|${fallbackMarks.join('|')}`;
         let excerpt = imageCache.get(key);
         if (!excerpt) {
           try {
-            excerpt = await runPythonAction({ action: 'book_excerpt', file_name: fileName, page, highlight: query, zoom: 2.0 }, { timeoutMs: 30000 });
+            excerpt = await runPythonAction({ action: 'book_excerpt', file_name: fileName, page, highlight: query, zoom: 2.0, marks, fallback_marks: fallbackMarks }, { timeoutMs: 30000 });
             if (excerpt && !excerpt.error) cacheImage(key, excerpt);
           } catch (error) {
             console.warn('[Book view] Passage not rendered:', error.message);

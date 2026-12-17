@@ -1201,7 +1201,9 @@ def dispatch(payload):
     if action == "book_excerpt":
         import book_pages
         return {"results": book_pages.render_excerpt(payload.get("file_name"), payload.get("page"),
-                                                     payload.get("highlight") or "", payload.get("zoom") or 2.0)}
+                                                     payload.get("highlight") or "", payload.get("zoom") or 2.0,
+                                                     payload.get("marks") or None,
+                                                     payload.get("fallback_marks") or None)}
     if action == "book_phrase_passages":
         return {"results": book_phrase_passages(payload.get("phrases") or [], payload.get("limit") or 6)}
     if action == "legislation_provisions":

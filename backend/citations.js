@@ -4,7 +4,8 @@
  * Turns the retrieved chunks and the model's draft answer into what the chat shows:
  *   - the numbered context block the model answers from ([Source N] per retrieved chunk)
  *   - an answer whose inline markers are [1], [2] ... matching a numbered source list
- *   - a source list holding only the documents the answer actually cites, most relevant first
+ *   - a source list holding only the documents the answer actually cites, numbered in the order
+ *     the answer first cites them ([1] is the first citation in the text)
  *
  * Everything here is pure (no network, no database) so it can be unit-tested.
  */
@@ -12,7 +13,10 @@
 // What the model writes when nothing on point was found. The reader never sees this sentence
 // as it is: noAnswer.js turns it into a reply that says what was searched and how to rephrase.
 const NO_ANSWER_TEXT = "I couldn't find authority on this in the CLA database.";
-const DISCLAIMER_TEXT = 'This is legal research, not legal advice. Please verify against the primary source.';
+// The client's wording (Dec 2026). The chat shows it in small grey type under the answer.
+const DISCLAIMER_TEXT = 'The information provided by CLAonline is for legal research purposes only and does not constitute legal advice. Users should verify all content against the relevant primary sources before relying on it.';
+// A disclaimer line of any wording, old or new ("This is legal research, not legal advice.").
+const DISCLAIMER_LINE_RE = /^[ \t>*_]*[^\n]{0,80}\b(?:not legal advice|does not constitute legal advice)\b[^\n]*$/gim;
 
 const SOURCE_TYPE_LABELS = [
   [/legis/i, 'Legislation'],
@@ -440,6 +444,38 @@ const MIN_TOKENS_TO_JUDGE = 4;
  * passage that plainly supports the sentence better, and drops a citation only when the
  * cited passage shares essentially nothing with the sentence.
  */
+/**
+ * A sentence that names a provision ("Rule 13 applies to ...") and cites several passages keeps
+ * only the passages of that provision when one of them is: a co-cited passage of another
+ * provision of an instrument (the opening rules, a neighbouring section) would open on text
+ * that does not say what the sentence says. Passages whose provision is unknown, and passages
+ * that mention the named provision in their own words, are kept.
+ */
+function dropOffProvision(sentence, citedIndices, chunks) {
+  if (citedIndices.length < 2) return citedIndices;
+  const named = new Set();
+  const re = /\b(section|rule|regulation|paragraph)s?\s+(\d{1,3}[A-Z]{0,3})\b/gi;
+  let m;
+  while ((m = re.exec(String(sentence || ''))) !== null) named.add(`${m[1].toLowerCase()} ${m[2].toUpperCase()}`);
+  if (!named.size) return citedIndices;
+  const verdict = citedIndices.map((idx) => {
+    const r = chunks[idx];
+    if (!r || !isLegislation(r)) return 'unknown';
+    const unit = provisionUnit(r.doc_title || r.law_title).toLowerCase();
+    if (![...named].some((p) => p.startsWith(`${unit} `))) return 'unknown';
+    const own = [provisionOf(r), ...provisionCandidates(r)].filter(Boolean)
+      .map((p) => String(p).toLowerCase().match(/(section|rule|regulation|paragraph)\s+(\d{1,3}[a-z]{0,3})/))
+      .filter(Boolean).map((x) => `${x[1]} ${x[2].toUpperCase()}`);
+    if (!own.length) return 'unknown';
+    if (own.some((p) => named.has(p))) return 'match';
+    const body = chunkBody(r).toLowerCase();
+    if ([...named].some((p) => new RegExp(`\\b${p.replace(' ', '\\s+')}\\b`, 'i').test(body))) return 'unknown';
+    return 'other';
+  });
+  if (!verdict.includes('match')) return citedIndices;
+  return citedIndices.filter((_, k) => verdict[k] !== 'other');
+}
+
 function verifyMarker(sentence, citedIndices, passageTokenList) {
   const sentenceTokens = supportTokens(sentence);
   let weight = 0;
@@ -713,6 +749,7 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
   }
 
   answer = stripMetaCommentary(answer);
+  answer = pruneAssumptions(answer);
   if (isHollowAnswer(answer)) {
     return { answer: NO_ANSWER_TEXT, sources: [], stats: { cited: 0, noAnswer: true, hollow: true } };
   }
@@ -731,7 +768,8 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
     let verified = cited;
     if (cited.length) {
       stats.markers += 1;
-      verified = verifyMarker(sentenceBefore(answer, match.index), cited, passageTokenList);
+      const sentence = sentenceBefore(answer, match.index);
+      verified = dropOffProvision(sentence, verifyMarker(sentence, cited, passageTokenList), chunks);
       const lost = cited.filter((idx) => !verified.includes(idx)).length;
       const gained = verified.filter((idx) => !cited.includes(idx)).length;
       stats.reattributed += gained;
@@ -742,18 +780,20 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
 
   pinpointFromSentences(chunks, markerPlan, answer);
 
-  // Group the cited chunks into documents and rank the documents by relevance.
+  // Group the cited chunks into documents. Sources are numbered in the order the answer first
+  // cites them: the first citation is [1], the next new source [2], and so on.
   const groups = new Map();
-  for (const marker of markerPlan) {
+  markerPlan.forEach((marker, position) => {
+    // Within one marker run ("[4][2]") the order is the run's own.
     for (const idx of marker.chunkIndices) {
       const key = documentKey(chunks[idx]);
-      if (!groups.has(key)) groups.set(key, { key, chunkIndexSet: new Set(), citeCount: 0 });
+      if (!groups.has(key)) groups.set(key, { key, chunkIndexSet: new Set(), citeCount: 0, firstCited: position });
       groups.get(key).chunkIndexSet.add(idx);
     }
     for (const key of new Set(marker.chunkIndices.map((idx) => documentKey(chunks[idx])))) {
       groups.get(key).citeCount += 1;
     }
-  }
+  });
 
   let ranked = [...groups.values()].map((group) => {
     const groupChunks = [...group.chunkIndexSet].sort((a, b) => relevanceOf(chunks[b]) - relevanceOf(chunks[a])).map((idx) => chunks[idx]);
@@ -763,7 +803,7 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
       relevance: Math.max(...groupChunks.map(relevanceOf)),
       ranking: Math.max(...groupChunks.map(rankingScoreOf)),
     };
-  }).sort((a, b) => (b.ranking - a.ranking) || (b.citeCount - a.citeCount));
+  }).sort((a, b) => (a.firstCited - b.firstCited) || (b.ranking - a.ranking));
 
   // The model answered from the context but left out markers: list the top documents.
   if (ranked.length === 0 && chunks.length > 0) {
@@ -807,17 +847,99 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  if (!answer.includes('not legal advice')) {
-    answer = `${answer}\n\n${DISCLAIMER_TEXT}`;
-  }
+  answer = withCurrentDisclaimer(answer);
 
   stats.cited = sources.length;
   return { answer, sources, stats };
 }
 
+// An assumption that the facts are what the question says ("This is a genuine rights offer ...").
+const NON_ASSUMPTION_RE = /^(?:that\s+)?(?:this|the|it)\s+(?:proposed\s+)?(?:\w+\s+){0,3}(?:is|are)\s+(?:a\s+|an\s+)?(?:genuine|bona fide|as described|as stated)\b/i;
+// "This is a pro rata offer to existing shareholders, not a selective allotment": a
+// characterisation the Analysis draws, not a fact the answer is waiting on.
+const CHARACTERISATION_RE = /^(?:this|it|the\s+\w+(?:\s+\w+)?)\s+(?:is|are)\s+(?:a|an|the)?\b[^.;]{0,200}?(?:,|—|–|\s-)\s*(?:and\s+)?not\s+(?:a|an|merely|simply|just)?\b/i;
+// An item that says what happens if the fact is otherwise is a real branch of the answer.
+const BRANCH_RE = /\b(?:if|unless|whether|otherwise|depends?|depending)\b/i;
+const CHARACTERISATION_REPEAT_SHARE = 0.6;
+const ASSUMPTION_REPEAT_SHARE = 0.85;
+const MIN_ASSUMPTION_TOKENS = 4;
+
+/**
+ * The client wants an Assumptions section only when the answer really depends on it. An item
+ * that only says the facts are as stated, or whose words the Summary and Analysis already carry
+ * (it repeats a distinction the Analysis draws), is removed; a section left empty goes with its
+ * heading.
+ */
+function pruneAssumptions(answer) {
+  const text = String(answer || '');
+  const heading = text.match(/^##[ \t]+Assumptions?[ \t]*$/im);
+  if (!heading) return text;
+  const start = heading.index;
+  const afterHeading = start + heading[0].length;
+  const nextHeading = text.slice(afterHeading).search(/^##[ \t]+\S/m);
+  const end = nextHeading === -1 ? text.length : afterHeading + nextHeading;
+  const section = text.slice(afterHeading, end);
+  // The disclaimer line can sit right after the section: it is not an assumption.
+  const disclaimerAt = section.search(DISCLAIMER_LINE_RE);
+  const body = disclaimerAt === -1 ? section : section.slice(0, disclaimerAt);
+  const tail = disclaimerAt === -1 ? '' : section.slice(disclaimerAt);
+  const rest = supportTokens(text.slice(0, start) + text.slice(end));
+
+  const items = body.split(/\n(?=[ \t]*(?:[-*\u2022]|\d+[.)])\s)|\n\s*\n/).map((item) => item.trim()).filter(Boolean);
+  const kept = items.filter((item) => {
+    const plain = item.replace(/^(?:[-*\u2022]|\d+[.)])\s+/, '').replace(/\*\*|==|__/g, '').trim();
+    if (NON_ASSUMPTION_RE.test(plain)) return false;
+    const tokens = supportTokens(plain);
+    if (tokens.size < MIN_ASSUMPTION_TOKENS) return true;
+    const repeated = supportScore(tokens, rest);
+    if (CHARACTERISATION_RE.test(plain) && repeated >= CHARACTERISATION_REPEAT_SHARE) return false;
+    // "The borrower is a private company: section 185(2) applies ..." states a fact and its outcome.
+    if (BRANCH_RE.test(plain) || /^[^:]{5,140}:\s+\S/.test(plain)) return true;
+    return repeated < ASSUMPTION_REPEAT_SHARE;
+  });
+  if (kept.length === items.length) return text;
+  const rebuilt = kept.length ? `${text.slice(0, afterHeading)}\n\n${kept.join('\n')}\n\n${tail.trim()}` : `${text.slice(0, start)}${tail.trim()}`;
+  return `${rebuilt.trimEnd()}${end < text.length ? `\n\n${text.slice(end).trimStart()}` : ''}`.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** The answer with its disclaimer line (whatever its wording) replaced by the current one, at the end. */
+function withCurrentDisclaimer(answer) {
+  const body = String(answer || '').replace(DISCLAIMER_LINE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  return body ? `${body}\n\n${DISCLAIMER_TEXT}` : body;
+}
+
+/**
+ * Answers saved before Dec 2026 numbered their sources by relevance, so the first citation in the
+ * text could be [3]. This renumbers them in the order the text first cites them; a source the
+ * text never cites keeps its place after those. Returns { answer, sources } (unchanged if in order).
+ */
+function renumberByAppearance(answer, sources) {
+  const list = Array.isArray(sources) ? sources.filter(Boolean) : [];
+  const text = String(answer || '');
+  if (!list.length || list.some((s) => s.number == null)) return { answer: text, sources: list };
+  const known = new Set(list.map((s) => Number(s.number)));
+  const order = [];
+  for (const m of text.matchAll(/\[(\d{1,2})\](?!\()/g)) {
+    const n = Number(m[1]);
+    if (known.has(n) && !order.includes(n)) order.push(n);
+  }
+  for (const s of list) if (!order.includes(Number(s.number))) order.push(Number(s.number));
+  if (order.every((n, i) => n === i + 1)) return { answer: text, sources: list };
+  const map = new Map(order.map((n, i) => [n, i + 1]));
+  const renumbered = text
+    .replace(/\[(\d{1,2})\](?!\()/g, (all, d) => (map.has(Number(d)) ? `[${map.get(Number(d))}]` : all))
+    .replace(/\[\d{1,2}\](?:[ \t]*\[\d{1,2}\])+/g, (run) => [...new Set(run.match(/\d{1,2}/g).map(Number))].sort((a, b) => a - b).map((n) => `[${n}]`).join(''));
+  const out = list.map((s) => ({ ...s, number: map.get(Number(s.number)) })).sort((a, b) => a.number - b.number);
+  return { answer: renumbered, sources: out };
+}
+
 module.exports = {
   NO_ANSWER_TEXT,
   DISCLAIMER_TEXT,
+  withCurrentDisclaimer,
+  renumberByAppearance,
+  pruneAssumptions,
+  dropOffProvision,
   isNoAnswer,
   sourceTypeLabel,
   repairLostCharacters,

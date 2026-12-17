@@ -4,7 +4,8 @@
  * Everything around the answer pipeline of POST /api/ask that the reader feels:
  *   - streaming: with { stream: true } the reply is a Server-Sent Events stream of
  *       meta     { session_id, user_message }          as soon as the question is saved
- *       progress { stage, message }                     while the research runs
+ *       progress { stage, message, notes }              while the research runs (notes: status lines
+ *                                                       about the question, see progressNotes.js)
  *       delta    { text } / { reset: true }             the answer as it is written
  *       final    { ...the JSON body the endpoint has always returned, plus ids }
  *       title    { session_id, title }                  the chat's descriptive title
@@ -161,7 +162,7 @@ function createAskDelivery({ db, chatStore, generateFlash }) {
       sse = sseWriter(res);
       sse.send('meta', { session_id: sessionId, request_id: requestId, user_message: userMessage });
       heartbeat = setInterval(() => sse.comment('keep-alive'), HEARTBEAT_MS);
-      progressListeners.set(requestId, (state) => sse.send('progress', { stage: state.currentStage, stageIndex: state.stageIndex, message: state.message }));
+      progressListeners.set(requestId, (state) => sse.send('progress', { stage: state.currentStage, stageIndex: state.stageIndex, message: state.message, notes: state.notes || [] }));
       req.onAnswerDelta = (text) => {
         if (text === null) sse.send('delta', { reset: true });
         else if (text) sse.send('delta', { text });

@@ -19,14 +19,14 @@ function normalizeFollowUpQuestions(payload) {
   const normalizeList = (value) => {
     if (Array.isArray(value)) {
       return value
-        .map(item => (item == null ? '' : String(item).trim()))
+        .map(item => (item == null ? null : toUserVoice(item)))
         .filter(Boolean);
     }
 
     if (typeof value === 'string') {
       return value
         .split(/\r?\n/)
-        .map(item => item.trim())
+        .map(item => toUserVoice(item))
         .filter(Boolean);
     }
 
@@ -66,6 +66,42 @@ function normalizeFollowUpQuestions(payload) {
   }
 
   return [];
+}
+
+/**
+ * A suggested follow-up in the user's voice. The reader clicks it to send it as their own
+ * question, so "Would you like the titles of the 8 circulars?" (the assistant offering) becomes
+ * "Can you give me the titles of the 8 circulars?". A question that asks the reader for facts
+ * ("Is your company listed?") cannot be sent by the reader and is dropped (null).
+ */
+function toUserVoice(question) {
+  let q = String(question || '').replace(/\s+/g, ' ').replace(/^["'“‘]+|["'”’]+$/g, '').trim();
+  if (!q) return null;
+  const mine = (text) => text.replace(/\byour\b/gi, 'my').replace(/\byours\b/gi, 'mine').replace(/\byourself\b/gi, 'myself');
+  const ask = (text) => `${text.replace(/[?.!]+$/, '').trim()}?`;
+  let m;
+  if ((m = q.match(/^(?:would|do|did) you (?:like|want|wish) me to (.+)$/i)) || (m = q.match(/^(?:shall|should|can|may) I (.+)$/i))) {
+    return ask(`Can you ${mine(m[1])}`);
+  }
+  if ((m = q.match(/^(?:would|do) you (?:like|want|wish) to (?:know|understand|learn|find out) (.+)$/i))) {
+    return ask(`Can you tell me ${mine(m[1])}`);
+  }
+  if ((m = q.match(/^(?:would|do) you (?:like|want|wish) to (?:see|view|get|have|receive|look at|review) (.+)$/i))) {
+    return ask(`Can you show me ${mine(m[1])}`);
+  }
+  if ((m = q.match(/^(?:would|do) you (?:like|want|wish) to (\w+) (.+)$/i))) {
+    return ask(`Can you help me ${m[1].toLowerCase()} ${mine(m[2])}`);
+  }
+  if ((m = q.match(/^(?:would|do) you (?:like|want|need) (.+)$/i))) {
+    return ask(`Can you give me ${mine(m[1])}`);
+  }
+  // Asks the reader for a fact of their case: not something the reader can send.
+  if (/^(?:is|are|was|were|does|do|did|has|have|had|will)\s+your\b/i.test(q) || /^(?:are|were|have|had|did|do)\s+you\b/i.test(q)) return null;
+  if (/^(?:what|which|how|when|where|who)\b[^?]*\b(?:your|you)\b/i.test(q) && !/\b(?:can|could|would) you\b/i.test(q)) {
+    // "What is your company's turnover?" asks the reader; "What do you mean by ...?" does not.
+    if (/\byour\b/i.test(q)) return null;
+  }
+  return q;
 }
 
 /**
@@ -115,6 +151,7 @@ function parseAnswerAndSuggestions(rawAnswer, { keepSourcesSection = false } = {
 }
 
 module.exports = {
+  toUserVoice,
   cleanResponseText,
   normalizeFollowUpQuestions,
   parseAnswerAndSuggestions

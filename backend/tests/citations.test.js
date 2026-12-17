@@ -57,7 +57,7 @@ test('context block numbers each chunk and leaves out the stored header', () => 
   assert.ok(!block.includes('[Legislation | Title:'), 'stored chunk header must not be repeated');
 });
 
-test('only cited sources are listed, ranked by relevance, and markers are renumbered to match', () => {
+test('only cited sources are listed, numbered in the order the answer first cites them', () => {
   const draft = [
     '**Overview**',
     'The first directors\' particulars and consent are filed in Form DIR.12 [Source 2]. The incorporation application is filed in Form INC-32 (SPICe) with the prescribed fee [Source 3].',
@@ -76,16 +76,20 @@ test('only cited sources are listed, ranked by relevance, and markers are renumb
   // Sources 1 (article) and 5 (book) were retrieved but never cited: they are not listed.
   assert.equal(sources.length, 3);
   assert.deepEqual(sources.map((s) => s.number), [1, 2, 3]);
-  // The case has the higher relevance score, so it is source 1. The rule chunks are cited
-  // pinpoint: Rule 17 is its own source, the unnumbered chunk stays with the Rules.
-  assert.equal(sources[0].title, 'Dmitry Rosnin v. Registrar of Companies [2013] 112 CLA 107 (Bom.)');
-  assert.equal(sources[1].title, 'Companies (Incorporation) Rules, 2014, Rule 17');
-  assert.equal(sources[2].title, 'Companies (Incorporation) Rules, 2014');
-  assert.equal(sources[1].type_label, 'Legislation');
+  // The client's rule: the first citation in the text is [1], the next new source [2], and so on
+  // (not by relevance). The rule chunks are cited pinpoint: Rule 17 is its own source, the
+  // unnumbered chunk stays with the Rules.
+  assert.equal(sources[0].title, 'Companies (Incorporation) Rules, 2014, Rule 17');
+  assert.equal(sources[1].title, 'Companies (Incorporation) Rules, 2014');
+  assert.equal(sources[2].title, 'Dmitry Rosnin v. Registrar of Companies [2013] 112 CLA 107 (Bom.)');
+  assert.equal(sources[0].type_label, 'Legislation');
 
-  assert.match(answer, /Form DIR\.12 \[2\]\./);
-  assert.match(answer, /private limited company \[1\]\./);
-  assert.match(answer, /\(SPICe\) \[2\]\[3\]\./);
+  assert.match(answer, /Form DIR\.12 \[1\]\./);
+  assert.match(answer, /prescribed fee \[2\]\./);
+  assert.match(answer, /private limited company \[3\]\./);
+  assert.match(answer, /\(SPICe\) \[1\]\[2\]\./);
+  const firstMarkers = [...answer.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1]));
+  assert.deepEqual([...new Set(firstMarkers)], [1, 2, 3], 'numbers appear in order of first citation');
   assert.ok(!/\[Source/i.test(answer), 'no raw [Source N] placeholder is left');
 
   // Two heading levels.
@@ -93,7 +97,7 @@ test('only cited sources are listed, ranked by relevance, and markers are renumb
   assert.match(answer, /^## Analysis$/m);
   assert.match(answer, /^### Foreign subscribers$/m);
   assert.match(answer, /^## Conclusion$/m);
-  assert.match(answer, /not legal advice/);
+  assert.match(answer, /does not constitute legal advice\. Users should verify all content against the relevant primary sources before relying on it\.$/);
 });
 
 test('a citation to a passage that does not support the sentence is moved to the one that does', () => {

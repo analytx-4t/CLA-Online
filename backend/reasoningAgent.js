@@ -184,13 +184,13 @@ R3. Citing. End every sentence or list item that states law taken from a passage
 R4. Format (this replaces the order of items in Part C; the content of each item is unchanged). Do NOT write a "Position" line and do NOT write a "Route map": they add nothing to the analysis. Write, in this order:
   "## Summary": the short answer in one to three sentences; the first sentence answers the question directly with the key condition.
   "## Analysis": the step-by-step analysis (Part C items 5 to 8), with a "### " sub-heading per issue (for example "### Governing provision", "### Parallel regimes and other requirements", "### Consequences of breach", "### Conflicts, currency and what changed"); leave out any item the question does not raise. Where two or more routes matter, deal with each route inside the analysis.
-  "## Assumptions": only when the answer depends on facts the question does not give: each assumption with the outcome for each branch, in a few lines.
+  "## Assumptions": only when the answer turns on a fact the question does not give, so that a different fact would change the outcome (for example, a legal exception would apply if the facts were otherwise): each such fact with the outcome for each branch, in a few lines. Never list as an assumption that the transaction is genuine or is what the question describes, a distinction or characterisation the Analysis already draws, or a general caveat. If there is no such fact, leave the "## Assumptions" heading out altogether.
   Then the "Please note" line if A7 allows it.
 Make each point once. Do not restate in the Analysis what the Summary already says, beyond naming the conclusion an issue leads to, and do not repeat a rule, condition or citation in a later section. A LOOKUP question takes "## Summary" and a short "## Analysis" only. Put grids in Markdown tables. Do not use "#" headings.
 
 R4A. Complete lists. When the question asks for everything of a kind (all amendments, notifications or circulars of a period, every work of an author, how many ...), use ${TOOL_CATALOGUE} and cover EVERY entry it returns that answers the question, grouped sensibly (by regulator, by type, by year), with the total count. Never present a partial list as complete; if the list is long, give every title in a compact list and the detail for the most significant ones. When the first message contains a "CATALOGUE" block, that block is the complete list: work from it.
 
-R5. Close with the line "This is legal research, not legal advice." Then, on a new line, write ---SUGGESTIONS--- followed by three follow-up questions the user might ask next, one per line.
+R5. Close with the line "This is legal research, not legal advice." Then, on a new line, write ---SUGGESTIONS--- followed by three follow-up questions the user might ask next, one per line. The user clicks one to send it as their own message, so write each in the user's voice, as a question to you: "What are the titles and dates of the 8 circulars and 3 notifications?", never "Would you like the titles and dates ...?". Never offer anything or ask the user for facts.
 
 R6. Attached documents, when present, are the user's own material: use them for facts only, never as a source of law, and give them no [N] number.
 
@@ -397,7 +397,8 @@ function addUsage(total, usage = {}) {
  *                                             (OpenAIProvider.respond).
  * @param {Object}   [input.requestContext]    Passed to the provider for tracing.
  * @param {Object}   [input.limits]            Overrides: { maxRounds, maxSearches, timeBudgetMs, maxOutputTokens, reasoningEffort }.
- * @param {Function} [input.onProgress]        Called with a short status line after each turn.
+ * @param {Function} [input.onProgress]        Called after each turn with a short status line and
+ *                                              { passages } (the passages that turn read for the first time).
  * @returns {Promise<{answer: string, passages: Array, trace: Object}>}
  */
 async function runReasoningAgent({
@@ -536,6 +537,7 @@ async function runReasoningAgent({
       }
 
       let batchIndex = 0;
+      const readNow = [];
       for (const item of planned) {
         let text;
         if (item.error) {
@@ -548,6 +550,7 @@ async function runReasoningAgent({
             text = 'The search could not be completed. Try again with a different query, or answer from the passages you have.';
           } else {
             const placed = register.add(results);
+            readNow.push(...placed.filter((p) => p.isNew).map((p) => p.passage));
             trace.searches.push({ query: item.label, results: results.length, newPassages: placed.filter((p) => p.isNew).length });
             text = toolResultText(placed, { registerFull: register.full });
             if (results.listing) text = `${results.listing}\n\nOPENING PASSAGES OF THE LISTED ENTRIES:\n\n${text}`;
@@ -556,7 +559,7 @@ async function runReasoningAgent({
         input.push({ type: 'function_call_output', call_id: item.call.callId, output: text });
       }
 
-      onProgress(`Researching the law · ${trace.searches.length} searches · ${register.list.length} passages read`);
+      onProgress(`Researching the law · ${trace.searches.length} searches · ${register.list.length} passages read`, { passages: readNow });
       continue;
     }
 

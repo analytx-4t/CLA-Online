@@ -3,17 +3,19 @@
  *
  * The page a reader sees when they open a cited source (beside the answer, or in its own tab).
  *
- * By default it shows ONLY what the answer relied on: the source's name and details at the top
- * (case name, citation, court, bench, date; author for articles), then each cited passage under
- * the heading it belongs to (the section of an Act, the Synopsis of a case, ...). Judgments are
- * set out as numbered paragraphs. `full: true` shows the whole text with the cited passages
- * marked, for the reader who asks for it.
+ * It shows ONLY what the answer relied on: the source's name and details at the top (case name,
+ * citation, court, bench, date; author for articles), then, under the heading each belongs to
+ * (the section of an Act, the Synopsis of a case, ...), the paragraphs that hold the words the
+ * answer relies on. Those words alone are highlighted (highlightSpans.js finds them); a
+ * paragraph of the cited passage with nothing highlighted is not shown, in the panel or in a
+ * tab of its own. Judgments are set out as numbered paragraphs.
  *
  * The stored chunks of a record overlap and are cut mid-word, so the record's text is rebuilt
- * first and split into real paragraphs; a cited passage is then always whole paragraphs.
+ * first and split into real paragraphs (for an Act: sections, sub-sections and provisos).
  */
 
 const { repairLostCharacters, sourceTypeLabel, cleanBookTitle, supportTokens, supportScore } = require('./citations');
+const { lexicalSpans, claimsFrom } = require('./highlightSpans');
 
 function escapeHTML(value) {
   if (value === null || value === undefined) return '';
@@ -122,7 +124,24 @@ const CATCHWORDS_INSIDE = new RegExp(`(?<=[.?!]["”’)]?\\s+)(?=[A-Z][A-Za-z&'
 const AFTER_HELD = /(?<=\bHeld\b[^\[\]]{0,240}\[\s*Paras?\b[^\]]{0,40}\]\s*\.?)\s+(?=[A-Z“"(])/g;
 const CASE_HEADINGS = /^(SYNOPSIS|Synopsis|COMMENTS?|Comments?|Editorial [Cc]omments?|HEADNOTES?|Headnotes?|JUDGMENT|Judgment|ORDER|Order|FACTS|Facts|Held)\b[:.]?(?=\s+[A-Z“"(]|\s*$)/;
 const SECTION_HEAD_INLINE = /(?<=[.:;]\s|^)(?=\d{1,3}[A-Z]{0,4}\.\s+[A-Z][^\n.]{2,180}\n)/gm;
-const SECTION_HEADING = /^(\d{1,3}[A-Z]{0,4})\.\s+(.{2,200})$/;
+// A section or rule heading run into the text: "... for registration. 3[14. Private placement. 1. For
+// the purposes ...". "3[" is the number of an amendment footnote. The heading's title has no
+// digits and ends with a full stop (or ":-"), which keeps "1. For the purposes of sub-section (2)"
+// from reading as one. Captures: 1 = the heading, 2 = what follows it.
+const RUN_IN_HEADING_RE = /(?<=^|[.:;]["”’)\]]?\s+|\]\s*)((?:\d{1,2}\[){0,2}\d{1,3}[A-Z]{0,3}\.\s*(?:\d{1,2}\[)?[A-Z][A-Za-z’'&,()\- ]{2,110}?(?:\.|:-|\.-|:—|\.—))\s+(?=[A-Z(“"]|\d{1,3}\.\s|\d{1,2}\[\(?\d)/g;
+// Sub-sections "(2) The application money ...", provisos and explanations start new paragraphs.
+const SUBSECTION_INLINE = /(?<=[.:;]["”’)\]]?\s)(?=\(\d{1,3}[A-Z]?\)\s+\S)|(?<=[.:;]\s)(?=(?:\d{1,2}\[)?(?:Provided(?: further| also)? that|Explanation\s*[.:\-–—]|Illustrations?\s*[.:\-–—]))/g;
+const SECTION_HEADING = /^(\d{1,3}[A-Z]{0,4})\.\s*((?:\d{1,2}\[)?[^\s\d(].{1,200})$/;
+
+/** "3[14. Private placement." → "14. Private placement" (footnote number and closing stop dropped). */
+function headingCore(text) {
+  return collapse(text).replace(/^(?:\d{1,2}\[)+(?=\d)/, '').replace(/(?:\.|:-|\.-|:—|\.—|:)$/, '').trim();
+}
+
+/** The title of a section heading as it is printed: "13[Issue of securities ...:-" → "Issue of securities ...". */
+function headingTitle(text) {
+  return collapse(text).replace(/^\d{1,2}\[/, '').replace(/\s*(?::-|\.-|:—|\.—|[.:])\s*$/, '').replace(/\]$/, '').trim();
+}
 // Amendment footnotes ("6. Enforced w.e.f. 01.04.2014 vide Notification …") look like section
 // headings but are not.
 const AMENDMENT_NOTE = /^\d{1,3}[A-Z]{0,4}\.\s+(?:Enforced|Substituted|Inserted|Omitted|Added|Renumbered|Re-?numbered|Amended|Deleted|Subs\.|Ins\.|Words?\b|The words\b|Proviso\b|Clause\b|Sub-section\b)|\bw\.e\.f\.|\bvide\s+(?:Notification|Act|the)\b/i;
@@ -138,7 +157,18 @@ function splitPoints(text, kind) {
     add(AFTER_HELD);
     add(/(?<=[.?!]["”’)]?\s+)(?=(?:SYNOPSIS|COMMENTS?|Synopsis|Comments)\s+[A-Z])/g);
   }
-  if (kind === 'legislation') add(SECTION_HEAD_INLINE);
+  if (kind === 'legislation') {
+    add(SECTION_HEAD_INLINE);
+    add(SUBSECTION_INLINE);
+    // A run-in heading is a paragraph of its own: cut before it and after it.
+    RUN_IN_HEADING_RE.lastIndex = 0;
+    let m;
+    while ((m = RUN_IN_HEADING_RE.exec(text)) !== null) {
+      if (m[1].split(/\s+/).length > 16) continue;
+      cuts.add(m.index);
+      cuts.add(m.index + m[1].length);
+    }
+  }
   return [...cuts].sort((a, b) => a - b);
 }
 
@@ -178,7 +208,18 @@ function paragraphs(text, kind) {
       push(start, end, 'para');
       continue;
     }
-    if (kind === 'legislation' && SECTION_HEADING.test(body) && !/[.;:]$/.test(body) && body.length <= 200 && !AMENDMENT_NOTE.test(body)) { push(start, end, 'section'); continue; }
+    if (kind === 'legislation' && body.length <= 200 && !AMENDMENT_NOTE.test(body)) {
+      const core = headingCore(body);
+      const m = core.match(SECTION_HEADING);
+      // A heading's title has no digits and no inner sentence; "1. For the purposes of sub-section (2) ..." is text.
+      const titleText = m ? headingTitle(m[2]) : '';
+      if (m && !/;$/.test(body) && !/\d/.test(titleText) && titleText.split(/\s+/).length <= 16 && !/[.;]\s/.test(titleText)) {
+        const heading = out.length;
+        push(start, end, 'section');
+        if (out[heading]) out[heading].heading = { number: m[1], title: headingTitle(m[2]) };
+        continue;
+      }
+    }
     if (kind !== 'book' && isGenericHeading(body)) { push(start, end, 'heading'); continue; }
     push(start, end, 'para');
   }
@@ -237,68 +278,37 @@ function findCitedChunks(chunks, citedIds, highlightText) {
   return [];
 }
 
-// Of several cited chunks, the one that best matches the sentence the reader clicked from.
-function pickFocusChunk(chunks, citedPositions, claim) {
-  if (!citedPositions.length) return -1;
-  if (!claim || citedPositions.length === 1) return citedPositions[0];
-  const claimTokens = supportTokens(claim);
-  let best = citedPositions[0];
-  let bestScore = -1;
-  for (const position of citedPositions) {
-    const score = supportScore(claimTokens, supportTokens(chunks[position].full_text || chunks[position].text));
-    if (score > bestScore) {
-      best = position;
-      bestScore = score;
-    }
-  }
-  return best;
-}
-
 function overlaps(p, range) {
   const shared = Math.min(p.end, range.end) - Math.max(p.start, range.start);
   if (shared <= 0) return false;
   return shared >= 15 || shared >= (p.end - p.start) / 2;
 }
 
-const SENTENCE_SPLIT_RE = /(?<=[.;:?!])\s+(?=[A-Z(“"\d])/;
-
-// Inside the cited passage, the sentences closest to the claim get the stronger highlight.
-function claimSentenceSet(texts, claim) {
-  const matches = new Set();
-  if (!claim) return matches;
-  const claimTokens = supportTokens(claim);
-  if (claimTokens.size < 3) return matches;
-  const scored = [];
-  for (const text of texts) {
-    for (const sentence of String(text).split(SENTENCE_SPLIT_RE)) {
-      const clean = collapse(sentence);
-      if (clean.length < 25) continue;
-      scored.push({ sentence: clean, score: supportScore(claimTokens, supportTokens(clean)) });
-    }
-  }
-  scored.sort((a, b) => b.score - a.score);
-  for (const item of scored.slice(0, 2)) {
-    if (item.score >= 0.3) matches.add(item.sentence);
-  }
-  return matches;
-}
-
 // ---------------------------------------------------------------------------
 // HTML
 // ---------------------------------------------------------------------------
 
-function inlineHTML(text, strong, kind) {
-  const sentences = strong && strong.size ? text.split(SENTENCE_SPLIT_RE) : [text];
-  return sentences.map((sentence) => {
-    let html = escapeHTML(kind === 'catchwords' ? sentence.replace(/\s+-\s+/g, ' – ') : sentence)
-      // "2[a term ...": the number of the amendment footnote, printed small.
-      .replace(/(^|[\s(“"])(\d{1,2})\[/g, '$1<sup class="fn">$2</sup>[')
-      // "[Paras 14 -16]": the paragraphs of the judgment a headnote comes from.
-      .replace(/\[\s*(Paras?)\s*([^\]]{1,40}?)\s*\]/g, (_, word, refs) => `<span class="para-ref" title="Paragraphs of the judgment">${word === 'Para' ? 'Para' : 'Paras'} ${escapeHTML(refs.replace(/\s*-\s*/g, '–').replace(/&amp;/g, '&'))}</span>`)
-      .replace(/\b(Held, (?:yes|no)\b)/g, '<strong class="held">$1</strong>');
-    if (strong && strong.has(collapse(sentence))) html = `<mark class="claim-match">${html}</mark>`;
-    return html;
-  }).join(' ');
+function decorate(text, kind) {
+  return escapeHTML(kind === 'catchwords' ? text.replace(/\s+-\s+/g, ' – ') : text)
+    // "2[a term ...": the number of the amendment footnote, printed small.
+    .replace(/(^|[\s(“"])(\d{1,2})\[/g, '$1<sup class="fn">$2</sup>[')
+    // "[Paras 14 -16]": the paragraphs of the judgment a headnote comes from.
+    .replace(/\[\s*(Paras?)\s*([^\]]{1,40}?)\s*\]/g, (_, word, refs) => `<span class="para-ref" title="Paragraphs of the judgment">${word === 'Para' ? 'Para' : 'Paras'} ${escapeHTML(refs.replace(/\s*-\s*/g, '–').replace(/&amp;/g, '&'))}</span>`)
+    .replace(/\b(Held, (?:yes|no)\b)/g, '<strong class="held">$1</strong>');
+}
+
+/** The paragraph's text with the words the answer relies on (`ranges`) highlighted. */
+function inlineHTML(text, ranges, kind) {
+  if (!ranges || !ranges.length) return decorate(text, kind);
+  let html = '';
+  let cursor = 0;
+  for (const r of ranges) {
+    if (r.start < cursor) continue;
+    html += decorate(text.slice(cursor, r.start), kind);
+    html += `<mark class="claim-match">${decorate(text.slice(r.start, r.end), kind)}</mark>`;
+    cursor = r.end;
+  }
+  return html + decorate(text.slice(cursor), kind);
 }
 
 function sectionWord(instrumentType, title) {
@@ -308,15 +318,20 @@ function sectionWord(instrumentType, title) {
   return 'Section';
 }
 
-function paragraphHTML(p, { strong, numbered, word }) {
+function sectionParts(p) {
+  if (p.heading) return p.heading;
+  const m = headingCore(p.text).match(SECTION_HEADING);
+  return m ? { number: m[1], title: headingTitle(m[2]) } : { number: '', title: p.text };
+}
+
+function paragraphHTML(p, { ranges, numbered, word }) {
   if (p.kind === 'heading') return `<h3 class="doc-heading">${escapeHTML(chapterText(p.text))}</h3>`;
   if (p.kind === 'section') {
-    const m = p.text.match(SECTION_HEADING);
-    return `<h3 class="doc-heading section-heading"><span class="sec-no">${escapeHTML(`${word} ${m[1]}`)}</span>${escapeHTML(m[2])}</h3>`;
+    const { number, title } = sectionParts(p);
+    return `<h3 class="doc-heading section-heading">${number ? `<span class="sec-no">${escapeHTML(`${word} ${number}`)}</span>` : ''}${escapeHTML(title)}</h3>`;
   }
   const cls = p.kind === 'para' ? 'para' : `para ${p.kind}`;
-  // The catchwords are an index of the case, not its words: they are never marked.
-  const body = inlineHTML(p.text, p.kind === 'catchwords' ? null : strong, p.kind);
+  const body = inlineHTML(p.text, ranges, p.kind);
   if (numbered && p.number != null) {
     return `<div class="${cls} numbered"><span class="pnum" aria-label="Paragraph ${p.number}">${p.number}</span><div class="ptext">${body}</div></div>`;
   }
@@ -324,25 +339,25 @@ function paragraphHTML(p, { strong, numbered, word }) {
 }
 
 /**
- * The heading a passage sits under, for a passage shown on its own: the section of an Act it
- * belongs to, the part of a case report (Synopsis, Comments), or the nearest heading.
+ * The heading a paragraph sits under: the section of an Act it belongs to, the part of a case
+ * report (Synopsis, Comments), or the nearest heading; `index` is that heading's paragraph.
  */
 function contextFor(paras, firstIndex, { isCase, isLegislation, word, sectionHint }) {
   for (let i = firstIndex - 1; i >= 0; i -= 1) {
     const p = paras[i];
     if (isLegislation && p.kind === 'section') {
-      const m = p.text.match(SECTION_HEADING);
-      return { label: `${word} ${m[1]}`, text: m[2], continued: true };
+      const { number, title } = sectionParts(p);
+      return { index: i, label: number ? `${word} ${number}` : null, text: title };
     }
     if (p.kind === 'heading') {
       // Some Act texts were indexed without their section numbers: the answer still knows the
       // section (from the source title), so name it rather than only the chapter.
-      if (isLegislation && sectionHint) return { label: sectionHint, text: chapterText(p.text), continued: false };
-      return { label: null, text: chapterText(p.text), continued: false };
+      if (isLegislation && sectionHint) return { index: i, label: sectionHint, text: chapterText(p.text) };
+      return { index: i, label: null, text: chapterText(p.text) };
     }
   }
-  if (isLegislation && sectionHint) return { label: sectionHint, text: '', continued: false };
-  if (isCase) return { label: null, text: 'Headnotes', continued: false };
+  if (isLegislation && sectionHint) return { index: -1, label: sectionHint, text: '' };
+  if (isCase) return { index: -1, label: null, text: 'Headnotes' };
   return null;
 }
 
@@ -392,8 +407,8 @@ const PAGE_STYLES = `
     .ctx .ctx-text { text-transform:none; letter-spacing:0; font-size:0.86rem; color:var(--text); font-family:'Times New Roman', Times, serif; font-weight:700; }
     .ctx .ctx-more { text-transform:none; letter-spacing:0; font-weight:500; font-style:italic; }
     .passage { scroll-margin-top:72px; }
-    .passage.cited { background:var(--cite-bg); border-left:4px solid var(--cite-border); border-radius:0 10px 10px 0; padding:14px 18px 6px; margin:0 0 22px; }
-    .full .passage.cited { margin:14px 0 18px -18px; }
+    .passage.cited { border-left:3px solid var(--border); padding:2px 0 2px 16px; margin:0 0 22px; }
+    .skip { color:var(--muted); font:600 0.95rem 'Inter', system-ui, sans-serif; margin:-0.4em 0 0.5em; user-select:none; }
     .doc-heading { font:700 0.98rem 'Inter', system-ui, sans-serif; margin:1.3em 0 0.6em; letter-spacing:0.01em; }
     .passage.cited > .doc-heading:first-child { margin-top:0.2em; }
     .section-heading .sec-no { color:var(--primary); margin-right:8px; }
@@ -406,12 +421,13 @@ const PAGE_STYLES = `
     .para-ref { display:inline-block; font:700 0.72rem/1.5 'Inter', system-ui, sans-serif; padding:0 7px; border-radius:999px; border:1px solid var(--border); background:var(--surface); color:var(--primary); white-space:nowrap; vertical-align:1px; }
     sup.fn { font:600 0.62em 'Inter', system-ui, sans-serif; color:var(--muted); margin-right:1px; }
     mark.claim-match { background:var(--claim-bg); color:var(--claim-text); padding:1px 2px; border-radius:3px; box-decoration-break:clone; -webkit-box-decoration-break:clone; }
+    .section-heading + .para, .ctx + .para { margin-top:0.2em; }
     .page-label { font:700 0.72rem 'Inter', system-ui, sans-serif; text-transform:uppercase; letter-spacing:0.08em; color:var(--muted); margin:0 0 8px; }
     .doc-note { font:500 0.84rem 'Inter', system-ui, sans-serif; color:var(--muted); padding:12px 36px 16px; border-top:1px solid var(--border); display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:center; }
     .doc-note a { color:var(--primary); font-weight:600; text-decoration:none; }
     .doc-note a:hover { text-decoration:underline; }
     .footer-actions { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:16px 36px; background:var(--bg); border-top:1px solid var(--border); font-size:0.8rem; color:var(--muted); }
-    @media (max-width:640px) { .top-nav { padding:0 14px; } .header-bar, .meta-grid, .cite-banner, .content-body, .doc-note, .footer-actions { padding-left:18px; padding-right:18px; } .document-title { font-size:1.3rem; } .full .passage.cited { margin-left:-10px; } }
+    @media (max-width:640px) { .top-nav { padding:0 14px; } .header-bar, .meta-grid, .cite-banner, .content-body, .doc-note, .footer-actions { padding-left:18px; padding-right:18px; } .document-title { font-size:1.3rem; } }
     @media print { .top-nav, .footer-actions, .cite-banner .nav-actions, .doc-note a { display:none; } .document-card { border:none; } }
     /* Embedded beside the answer (the chat's source panel): no page chrome. */
     body.embed { background:var(--surface); }
@@ -424,7 +440,6 @@ const PAGE_STYLES = `
     body.embed .meta-grid { padding:10px 20px 14px; gap:10px 16px; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); }
     body.embed .cite-banner { padding:8px 20px; font-size:0.82rem; position:sticky; top:0; z-index:2; }
     body.embed .content-body { padding:16px 20px 22px; font-size:1.04rem; }
-    body.embed .full .passage.cited { margin-left:-12px; }
     body.embed .doc-note { padding:10px 20px 14px; }
 `;
 
@@ -527,92 +542,165 @@ function metaItem(label, value) {
 }
 
 /**
+ * The record's paragraphs and which of them the answer cited.
+ *
  * @param {Object} details   { document, chunks, complete } from search_documents.py get_citation
- * @param {Object} options   { theme, citedIds, highlightText, claim, embed, full, fullUrl, citedUrl, author }
+ * @param {Object} options   { citedIds, highlightText, title }
+ * @returns {Object} { paras, candidates, ... }: `candidates` are the indexes of the cited
+ *          paragraphs of text, the ones whose words can be highlighted
  */
-function renderCitationPage(details, options = {}) {
+function prepareCitation(details, options = {}) {
   const doc = details.document || {};
   const chunks = Array.isArray(details.chunks) ? details.chunks : [];
   const isBook = Boolean(doc.is_book);
   const table = String(doc.source_table || '');
   const isCase = /case/i.test(table);
   const isLegislation = /legis/i.test(table);
-  const typeLabel = doc.instrument_type || sourceTypeLabel(doc.source_table, isBook);
-  const title = repairLostCharacters(isBook ? cleanBookTitle(doc.title) : collapse(doc.title)) || 'Source document';
-  const word = sectionWord(doc.instrument_type, doc.title);
-  const sectionHint = isLegislation ? sectionFromTitle(options.title) : '';
+  const kind = isBook ? 'book' : isCase ? 'case' : isLegislation ? 'legislation' : 'other';
 
   const citedPositions = findCitedChunks(chunks, options.citedIds, options.highlightText);
-  const focusChunk = pickFocusChunk(chunks, citedPositions, options.claim);
-
-  const kind = isBook ? 'book' : isCase ? 'case' : isLegislation ? 'legislation' : 'other';
   const { text, ranges } = joinChunks(chunks, { reflow: isBook });
   const paras = paragraphs(text, kind);
   if (isCase) numberParagraphs(paras);
   const citedRanges = citedPositions.map((p) => ranges[p]);
-  const focusRange = focusChunk >= 0 ? ranges[focusChunk] : null;
   paras.forEach((p) => {
     p.cited = citedRanges.some((r) => overlaps(p, r));
-    p.focus = Boolean(focusRange && overlaps(p, focusRange));
     if (isBook) {
       const at = ranges.findIndex((r) => p.start < r.end && p.end > r.start);
       p.page = at >= 0 ? chunks[at].page : null;
     }
   });
+  return { doc, chunks, paras, candidates: candidateParagraphs(paras, kind), isBook, isCase, isLegislation, kind, table };
+}
 
-  // Passages: runs of cited paragraphs. A heading between two cited paragraphs, or right
-  // before one, belongs to the passage.
-  const groups = [];
-  let current = null;
-  paras.forEach((p, i) => {
-    const leadsIn = (p.kind === 'heading' || p.kind === 'section') && paras[i + 1] && paras[i + 1].cited;
-    if (p.cited || leadsIn) {
-      if (!current) { current = { first: i, items: [] }; groups.push(current); }
-      current.items.push(p);
-    } else {
-      current = null;
-    }
-  });
-  let focusGroup = groups.findIndex((g) => g.items.some((p) => p.focus));
-  if (focusGroup < 0) focusGroup = 0;
+const MAX_CANDIDATE_CHARS = 11000;
 
-  const showFull = options.full === true || !groups.length;
-  const numbered = isCase;
-  const strongFor = (group) => claimSentenceSet(group.items.filter((p) => p.kind !== 'catchwords').map((p) => p.text), options.claim);
+/**
+ * The paragraphs whose words may be highlighted. A stored chunk is a slice of the record cut
+ * by length, so the words a sentence relies on can sit just outside it: the whole provision the
+ * cited chunk belongs to is offered for an Act (a sentence citing section 62 may rest on its
+ * clause (c) when the chunk only held clause (a)); a short record is offered whole; otherwise
+ * the cited paragraphs and their neighbours.
+ */
+function candidateParagraphs(paras, kind) {
+  // The catchwords of a headnote are an index of the case, not its words: never highlighted.
+  const isText = (p) => p.kind === 'para' || p.kind === 'holding';
+  const cited = paras.map((p, i) => (p.cited ? i : -1)).filter((i) => i >= 0);
+  const textIndexes = paras.map((p, i) => (isText(p) ? i : -1)).filter((i) => i >= 0);
+  // The cited passage could not be found in the record (an old link): look through all of it.
+  if (!cited.length) return trimToBudget(paras, textIndexes, textIndexes);
 
-  let content = '';
-  if (showFull) {
-    let lastPage = null;
-    const groupAt = new Map(groups.map((g, gi) => [g.first, gi]));
-    for (let i = 0; i < paras.length; i += 1) {
-      const p = paras[i];
-      if (isBook && p.page != null && p.page !== lastPage) {
-        lastPage = p.page;
-        content += `<div class="page-label">Page ${escapeHTML(p.page)}${doc.total_pages ? ` of ${escapeHTML(doc.total_pages)}` : ''}</div>`;
-      }
-      if (groupAt.has(i)) {
-        const gi = groupAt.get(i);
-        const group = groups[gi];
-        const strong = gi === focusGroup ? strongFor(group) : null;
-        content += `<section class="passage cited"${gi === focusGroup ? ' id="cited-focus"' : ''}>${group.items.map((q) => paragraphHTML(q, { strong, numbered, word })).join('')}</section>`;
-        i += group.items.length - 1;
-        continue;
-      }
-      content += paragraphHTML(p, { strong: null, numbered, word });
+  const chosen = new Set();
+  const totalChars = textIndexes.reduce((sum, i) => sum + paras[i].text.length, 0);
+  if (kind !== 'case' && totalChars <= MAX_CANDIDATE_CHARS) {
+    textIndexes.forEach((i) => chosen.add(i));
+  } else if (kind === 'legislation') {
+    for (const i of cited) {
+      let from = i;
+      while (from > 0 && paras[from].kind !== 'section') from -= 1;
+      let to = i + 1;
+      while (to < paras.length && paras[to].kind !== 'section') to += 1;
+      // No section headings in this text: the neighbours only.
+      if (paras[from].kind !== 'section' && to >= paras.length) { from = Math.max(0, i - 3); to = Math.min(paras.length, i + 4); }
+      for (let k = from; k < to; k += 1) chosen.add(k);
     }
   } else {
-    groups.forEach((group, gi) => {
-      if (gi > 0 && group.first > groups[gi - 1].first + groups[gi - 1].items.length) content += '<div class="gap" aria-hidden="true">• • •</div>';
-      const startsWithHeading = group.items[0].kind === 'heading' || group.items[0].kind === 'section';
-      const hasSection = group.items.some((p) => p.kind === 'section');
-      let ctx = startsWithHeading ? null : contextFor(paras, group.first, { isCase, isLegislation, word, sectionHint });
-      if (!ctx && sectionHint && !hasSection && !startsWithHeading) ctx = { label: sectionHint, text: '', continued: false };
-      const page = isBook && group.items[0].page != null ? `<div class="page-label">Page ${escapeHTML(group.items[0].page)}</div>` : '';
-      const ctxHTML = ctx ? `<div class="ctx">${ctx.label ? `<span class="ctx-label">${escapeHTML(ctx.label)}</span>` : ''}<span class="ctx-text">${escapeHTML(ctx.text)}</span>${ctx.continued ? '<span class="ctx-more">(continued)</span>' : ''}</div>` : '';
-      const strong = gi === focusGroup ? strongFor(group) : null;
-      content += `<section class="passage cited"${gi === focusGroup ? ' id="cited-focus"' : ''}>${page}${ctxHTML}${group.items.map((p) => paragraphHTML(p, { strong, numbered, word })).join('')}</section>`;
-    });
+    for (const i of cited) for (let k = i - 1; k <= i + 1; k += 1) chosen.add(k);
   }
+  const candidates = [...chosen].filter((i) => i >= 0 && i < paras.length && isText(paras[i])).sort((a, b) => a - b);
+  return trimToBudget(paras, candidates, cited);
+}
+
+/** Drops the candidates farthest from the cited paragraphs until the text fits the model's budget. */
+function trimToBudget(paras, candidates, cited) {
+  const distance = (i) => Math.min(...cited.map((c) => Math.abs(c - i)));
+  const kept = [...candidates];
+  let total = kept.reduce((sum, i) => sum + Math.min(paras[i].text.length, 2400), 0);
+  while (total > MAX_CANDIDATE_CHARS && kept.length > 1) {
+    let far = 0;
+    kept.forEach((i, k) => { if (distance(i) > distance(kept[far])) far = k; });
+    total -= Math.min(paras[kept[far]].text.length, 2400);
+    kept.splice(far, 1);
+  }
+  return kept;
+}
+
+/**
+ * @param {Object} details   { document, chunks, complete } from search_documents.py get_citation
+ * @param {Object} options   { theme, citedIds, highlightText, claim, claims, embed, author, title,
+ *                             prepared (from prepareCitation), marks (ranges per candidate, from highlightSpans) }
+ */
+function renderCitationPage(details, options = {}) {
+  const prep = options.prepared || prepareCitation(details, options);
+  const { doc, paras, candidates, isBook, isCase, isLegislation, table } = prep;
+  const typeLabel = doc.instrument_type || sourceTypeLabel(doc.source_table, isBook);
+  const title = repairLostCharacters(isBook ? cleanBookTitle(doc.title) : collapse(doc.title)) || 'Source document';
+  const word = sectionWord(doc.instrument_type, doc.title);
+  const sectionHint = isLegislation ? sectionFromTitle(options.title) : '';
+
+  // The words to highlight: from the model when the caller has them, else the closest clauses.
+  const claims = claimsFrom(options.claims || options.claim || '');
+  let marks = Array.isArray(options.marks) && options.marks.some((r) => r && r.length) ? options.marks : null;
+  if (!marks) {
+    // Without the model, the closest clauses of the cited paragraphs; the rest only if none match.
+    marks = candidates.map((i) => (paras[i].cited ? lexicalSpans(paras[i].text, claims) : []));
+    if (!marks.some((r) => r.length)) marks = candidates.map((i) => lexicalSpans(paras[i].text, claims));
+  }
+  const rangesAt = new Map(candidates.map((i, k) => [i, marks[k] || []]));
+
+  // Only the paragraphs that hold highlighted words are shown.
+  let shown = candidates.filter((i) => rangesAt.get(i).length);
+  // Nothing matched closely (the sentence is the answer's own reasoning, or it paraphrases
+  // loosely): the paragraph closest to the sentence, a cited one when as close, with its
+  // closest clause marked. Only when it shares no word at all is it shown without a mark.
+  if (!shown.length && candidates.length) {
+    const claimTokens = supportTokens(claims.join(' '));
+    const ranked = candidates
+      .map((i) => ({ i, score: claimTokens.size ? supportScore(claimTokens, supportTokens(paras[i].text)) : 0 }))
+      .sort((a, b) => b.score - a.score || Number(paras[b.i].cited) - Number(paras[a.i].cited) || a.i - b.i);
+    const best = ranked[0].score > 0 ? ranked[0].i : (candidates.find((i) => paras[i].cited) ?? candidates[0]);
+    rangesAt.set(best, lexicalSpans(paras[best].text, claims, { minShared: 1, minPrecision: 0.15, max: 1 }));
+    shown = [best];
+  }
+  const unmarked = !shown.some((i) => rangesAt.get(i).length);
+
+  // Paragraphs under the same heading are shown together, under that heading.
+  const blocks = [];
+  for (const i of shown) {
+    const ctx = contextFor(paras, i, { isCase, isLegislation, word, sectionHint });
+    const key = ctx ? `${ctx.index}|${ctx.label}|${ctx.text}` : 'none';
+    let block = blocks[blocks.length - 1];
+    if (!block || block.key !== key) {
+      block = { key, ctx, items: [] };
+      blocks.push(block);
+    }
+    block.items.push(i);
+  }
+
+  const numbered = isCase;
+  let content = '';
+  blocks.forEach((block, bi) => {
+    if (bi > 0) content += '<div class="gap" aria-hidden="true">• • •</div>';
+    const { ctx } = block;
+    const first = block.items[0];
+    const page = isBook && paras[first].page != null ? `<div class="page-label">Page ${escapeHTML(paras[first].page)}</div>` : '';
+    let ctxHTML = '';
+    if (ctx && (ctx.label || ctx.text)) {
+      ctxHTML = ctx.label && isLegislation
+        ? `<h3 class="doc-heading section-heading"><span class="sec-no">${escapeHTML(ctx.label)}</span>${escapeHTML(ctx.text)}</h3>`
+        : `<div class="ctx">${ctx.label ? `<span class="ctx-label">${escapeHTML(ctx.label)}</span>` : ''}<span class="ctx-text">${escapeHTML(ctx.text)}</span></div>`;
+    }
+    let body = '';
+    let previous = ctx && ctx.index >= 0 ? ctx.index : first - 1;
+    for (const i of block.items) {
+      // Text left out between two shown paragraphs (or between the heading and the first).
+      const skipped = paras.slice(previous + 1, i).some((p) => p.kind !== 'heading' && p.kind !== 'section');
+      if (skipped) body += '<div class="skip" aria-label="Text not shown">…</div>';
+      body += paragraphHTML(paras[i], { ranges: rangesAt.get(i), numbered, word });
+      previous = i;
+    }
+    content += `<section class="passage cited"${bi === 0 ? ' id="cited-focus"' : ''}>${page}${ctxHTML}${body}</section>`;
+  });
   if (!content) content = '<p>No text is available for this source.</p>';
 
   let subtitle = '';
@@ -627,33 +715,18 @@ function renderCitationPage(details, options = {}) {
     metaItem('Bench', doc.judge ? String(doc.judge).split('#').map(titleCaseName).filter(Boolean).join(', ') : null),
     metaItem(isCase ? 'Date of judgment' : 'Date', !isLegislation && !isBook ? formatDate(doc.doc_date) : null),
     metaItem('Author', author || null),
-    metaItem(isBook ? 'Topic' : 'Section', sections || sectionHint || null),
+    metaItem(isBook ? 'Topic' : 'Provision', sections || sectionHint || null),
     metaItem('Subject', !isBook && doc.subject && doc.subject !== doc.title ? collapse(doc.subject) : null),
   ].join('');
 
-  const many = groups.length > 1;
-  let banner;
-  if (!groups.length) {
-    banner = '<div class="cite-banner"><span>Full text of the cited source.</span></div>';
-  } else if (showFull) {
-    banner = '<div class="cite-banner">' +
-      `<span>${many ? `The ${groups.length} passages cited in the answer are highlighted.` : 'The passage cited in the answer is highlighted.'}</span>` +
-      '<span class="nav-actions"><button class="btn" id="jumpToCited" type="button">Go to cited passage</button>' +
-      (many ? '<button class="btn" id="prevCited" type="button" aria-label="Previous passage">&lsaquo;</button><button class="btn" id="nextCited" type="button" aria-label="Next passage">&rsaquo;</button>' : '') +
-      '</span></div>';
-  } else {
-    banner = '<div class="cite-banner">' +
-      `<span>${many ? 'Passages cited in the answer' : 'Passage cited in the answer'}</span>` +
-      (many ? `<span class="nav-actions"><span class="count" id="citedCount">Passage 1 of ${groups.length}</span><button class="btn" id="prevCited" type="button" aria-label="Previous passage">&lsaquo;</button><button class="btn" id="nextCited" type="button" aria-label="Next passage">&rsaquo;</button></span>` : '') +
-      '</div>';
-  }
-
-  let note = '';
-  const switchLink = showFull
-    ? (groups.length && options.citedUrl ? `<a href="${escapeHTML(options.citedUrl)}">Show only the cited ${many ? 'passages' : 'passage'}</a>` : '')
-    : (options.fullUrl ? `<a href="${escapeHTML(options.fullUrl)}" target="_blank" rel="noopener">Read the full ${isCase ? 'case report' : 'text'} &#8599;</a>` : '');
-  const noteText = showFull && details.complete === false ? 'This is a very long document, so the part around the cited passage is shown.' : '';
-  if (switchLink || noteText) note = `<div class="doc-note"><span>${escapeHTML(noteText)}</span>${switchLink}</div>`;
+  const many = blocks.length > 1;
+  const lead = unmarked
+    ? (many ? 'Passages cited in the answer' : 'Passage cited in the answer')
+    : 'Highlighted: the words the answer relies on';
+  const banner = '<div class="cite-banner">' +
+    `<span>${lead}</span>` +
+    (many ? `<span class="nav-actions"><span class="count" id="citedCount">Passage 1 of ${blocks.length}</span><button class="btn" id="prevCited" type="button" aria-label="Previous passage">&lsaquo;</button><button class="btn" id="nextCited" type="button" aria-label="Next passage">&rsaquo;</button></span>` : '') +
+    '</div>';
 
   const body = `      <div class="header-bar">
         <span class="badge">${escapeHTML(typeLabel)}</span>
@@ -662,10 +735,9 @@ function renderCitationPage(details, options = {}) {
       </div>
       ${meta ? `<div class="meta-grid">${meta}</div>` : ''}
       ${banner}
-      <div class="content-body${showFull ? ' full' : ''}">${content}</div>
-      ${note}`;
+      <div class="content-body">${content}</div>`;
 
-  return pageShell({ title, theme: options.theme, body, typeLabel, embed: options.embed, mode: showFull ? 'full' : 'cited' });
+  return pageShell({ title, theme: options.theme, body, typeLabel, embed: options.embed, mode: 'cited' });
 }
 
 /**
@@ -684,6 +756,7 @@ function renderCitationNotFound({ theme, sourceTable, highlightText, title, embe
 }
 
 module.exports = {
+  prepareCitation,
   renderCitationPage,
   renderCitationNotFound,
   findCitedChunks,

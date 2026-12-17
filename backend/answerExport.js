@@ -7,9 +7,15 @@
  */
 
 const JSZip = require('jszip');
+const { withCurrentDisclaimer, renumberByAppearance } = require('./citations');
 
 const FONT = 'Times New Roman';
-const DISCLAIMER_RE = /not legal advice/i;
+const DISCLAIMER_RE = /not legal advice|does not constitute legal advice/i;
+
+// An answer saved earlier: sources numbered in the order the text cites them, current disclaimer.
+function current(answer, sources) {
+  return renumberByAppearance(withCurrentDisclaimer(answer), numbered(sources));
+}
 
 function escapeXml(text) {
   return String(text || '')
@@ -87,24 +93,26 @@ function sourceLine(source) {
 // Word
 // ---------------------------------------------------------------------------
 
-function runXml({ text, bold, italic, superscript }, size = 24) {
+function runXml({ text, bold, italic, superscript, color }, size = 24) {
   const props = [
     `<w:rFonts w:ascii="${FONT}" w:hAnsi="${FONT}" w:cs="${FONT}"/>`,
     bold ? '<w:b/>' : '',
     italic ? '<w:i/>' : '',
+    color ? `<w:color w:val="${color}"/>` : '',
     superscript ? '<w:vertAlign w:val="superscript"/>' : '',
     `<w:sz w:val="${size}"/>`,
   ].join('');
   return `<w:r><w:rPr>${props}</w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
 }
 
-function paragraphXml(runs, { size = 24, spacingAfter = 160, indent = 0, keepBold = false, italic = false } = {}) {
+function paragraphXml(runs, { size = 24, spacingAfter = 160, indent = 0, keepBold = false, italic = false, color = null } = {}) {
   const ind = indent ? `<w:ind w:left="${indent}" w:hanging="280"/>` : '';
-  const body = runs.map((r) => runXml({ ...r, bold: r.bold || keepBold, italic: r.italic || italic }, size)).join('');
+  const body = runs.map((r) => runXml({ ...r, bold: r.bold || keepBold, italic: r.italic || italic, color }, size)).join('');
   return `<w:p><w:pPr><w:spacing w:after="${spacingAfter}" w:line="300" w:lineRule="auto"/>${ind}</w:pPr>${body}</w:p>`;
 }
 
-function documentXml({ question, answer, sources, exportedAt }) {
+function documentXml({ question, answer: savedAnswer, sources: savedSources, exportedAt }) {
+  const { answer, sources } = current(savedAnswer, savedSources);
   const parts = [];
   parts.push(paragraphXml([{ text: 'CLA Online — Research note' }], { size: 32, keepBold: true, spacingAfter: 80 }));
   parts.push(paragraphXml([{ text: `Exported ${exportedAt}` }], { size: 20, italic: true, spacingAfter: 240 }));
@@ -118,7 +126,9 @@ function documentXml({ question, answer, sources, exportedAt }) {
     else if (block.kind === 'li') parts.push(paragraphXml([{ text: '•  ' }, ...inlineRuns(block.text)], { indent: 560 }));
     else if (block.kind === 'oli') parts.push(paragraphXml([{ text: `${block.n}.  ` }, ...inlineRuns(block.text)], { indent: 560 }));
     else if (block.kind === 'quote') parts.push(paragraphXml(inlineRuns(block.text), { indent: 560, italic: true }));
-    else parts.push(paragraphXml(inlineRuns(block.text), { italic: DISCLAIMER_RE.test(block.text) }));
+    // The disclaimer: smaller, grey type.
+    else if (DISCLAIMER_RE.test(block.text)) parts.push(paragraphXml(inlineRuns(block.text), { size: 18, color: '7A7A7A' }));
+    else parts.push(paragraphXml(inlineRuns(block.text)));
   }
   if (sources && sources.length) {
     parts.push(paragraphXml([{ text: 'Sources' }], { size: 28, keepBold: true, spacingAfter: 100 }));
@@ -153,7 +163,8 @@ function inlineHtml(text) {
   }).join('');
 }
 
-function answerToPrintHtml({ question, answer, sources, exportedAt = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }), autoPrint = true }) {
+function answerToPrintHtml({ question, answer: savedAnswer, sources: savedSources, exportedAt = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }), autoPrint = true }) {
+  const { answer, sources } = current(savedAnswer, savedSources);
   const body = [];
   let list = null;
   const closeList = () => { if (list) { body.push(`</${list}>`); list = null; } };
@@ -180,7 +191,7 @@ header { border-bottom: 1px solid #d9d4c7; margin-bottom: 18px; padding-bottom: 
 header h1 { font-size: 18pt; margin: 0 0 4px; } header p { margin: 0; color: #6b665c; font-size: 10pt; font-style: italic; }
 .q { background: #f6f3ec; border-radius: 6px; padding: 10px 14px; margin: 0 0 18px; }
 h2 { font-size: 14pt; margin: 20px 0 6px; } h3 { font-size: 12.5pt; margin: 14px 0 4px; }
-sup { font-size: 8pt; color: #7a5c1e; } p.note { font-style: italic; color: #6b665c; font-size: 10.5pt; }
+sup { font-size: 8pt; color: #7a5c1e; } p.note { color: #7a7a7a; font-size: 9pt; margin-top: 18px; }
 blockquote { border-left: 3px solid #d9d4c7; margin: 8px 0; padding: 2px 12px; font-style: italic; }
 .sources { border-top: 1px solid #d9d4c7; margin-top: 22px; padding-top: 8px; font-size: 10.5pt; }
 .sources ol { list-style: none; padding: 0; } .sources li { margin: 0 0 4px; } .n { font-weight: bold; }
@@ -228,11 +239,11 @@ function chatToPlainText({ title, messages, exportedAt = new Date().toLocaleStri
       continue;
     }
     if (msg.role !== 'assistant' || !String(msg.content || '').trim()) continue;
-    out.push('ANSWER', answerToPlainText(msg.content), '');
-    const sources = (msg.metadata && msg.metadata.sources) || [];
+    const { answer, sources } = current(msg.content, (msg.metadata && msg.metadata.sources) || []);
+    out.push('ANSWER', answerToPlainText(answer), '');
     if (sources.length) {
       out.push('Sources');
-      numbered(sources).forEach((source) => out.push(`  [${source.number}] ${sourceLine(source)}`));
+      sources.forEach((source) => out.push(`  [${source.number}] ${sourceLine(source)}`));
       out.push('');
     }
   }

@@ -31,7 +31,7 @@
   --chat-tint: transparent;
   --font: "Times New Roman", Times, "Liberation Serif", serif;
   --mono: Consolas, Monaco, "Liberation Mono", monospace;
-  --column: 760px;
+  --column: 920px;
   --sidebar-w: 268px;
   --navbar-h: 55px;
 }
@@ -220,7 +220,7 @@ html[data-theme="dark"] .navbar-logo, html[data-theme="dark"] .welcome-logo { fi
 .send-btn:hover:not(:disabled) { background: var(--primary-strong); }
 .send-btn:active:not(:disabled) { transform: scale(.96); }
 .send-btn:disabled { opacity: .35; cursor: default; }
-.composer-note { max-width: var(--column); margin: 8px auto 0; text-align: center; font-size: 12.5px; color: var(--muted); }
+.composer-note { max-width: var(--column); margin: 8px auto 0; text-align: center; font-size: 11.5px; line-height: 1.45; color: var(--muted); text-wrap: balance; }
 .examples { max-width: var(--column); margin: 14px auto 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .app.has-chat .examples { display: none; }
 .example {
@@ -272,7 +272,7 @@ html[data-theme="dark"] .navbar-logo, html[data-theme="dark"] .welcome-logo { fi
 .answer th, .answer td { border: 1px solid var(--border-strong); padding: 6px 10px; text-align: left; vertical-align: top; }
 .answer th { background: var(--surface-2); }
 .answer hr { border: 0; border-top: 1px solid var(--border); margin: 1.2em 0; }
-.answer .note { color: var(--muted); font-style: italic; font-size: .98rem; }
+.answer .note { color: var(--muted); font-style: normal; font-size: .8rem; line-height: 1.5; margin-top: 1.2em; }
 .answer a { color: var(--primary); }
 .cite {
   display: inline-flex; align-items: center; justify-content: center; min-width: 1.45em; height: 1.35em; padding: 0 .32em; margin: 0 1px;
@@ -320,6 +320,8 @@ html[data-theme="dark"] .navbar-logo, html[data-theme="dark"] .welcome-logo { fi
 .status { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 1rem; margin: 2px 0 12px; }
 .status-dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--primary-soft); border-top-color: var(--primary); animation: spin .9s linear infinite; flex: 0 0 auto; }
 .status-text { animation: fade 2.2s ease-in-out infinite; }
+.status-text.turn { animation: status-in .45s ease-out, fade 2.2s ease-in-out .45s infinite; }
+@keyframes status-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .status-steps { display: flex; gap: 6px; margin-left: auto; }
 .status-steps i { width: 6px; height: 6px; border-radius: 50%; background: var(--border-strong); }
 .status-steps i.done { background: var(--primary); }

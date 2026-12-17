@@ -31,7 +31,11 @@ const { rankByAuthority, selectContext, describeRequest, definedTermsAskedAbout,
 const { verifyAnswer } = require('./answerVerifier');
 const { runReasoningAgent, splitAtSources } = require('./reasoningAgent');
 const { condenseIfLong } = require('./answerCondenser');
-const { renderCitationPage, renderCitationNotFound } = require('./citationPage');
+const { prepareCitation, renderCitationPage, renderCitationNotFound } = require('./citationPage');
+const { extractSupportSpans } = require('./highlightSpans');
+const { notesFromQuestion, notesFromPassages, provisionsIn } = require('./progressNotes');
+const { reviewAssumptions } = require('./assumptionReview');
+const assumptionModel = (request) => getLLMProvider('deepseek', settings.DEEPSEEK_FLASH_MODEL || 'deepseek-v4-flash').generate(request);
 const { checkBookPdf, bookPdfUrl, sendLocalBook } = require('./bookPdf');
 const { normalizeLegalQuery } = require('./legalQueryNormalizer');
 const { Server } = require('socket.io');
@@ -120,6 +124,8 @@ function updateRequestProgress(requestId, patch = {}) {
     stageIndex: Math.max(previous.stageIndex, nextStageIndex),
     currentStage: nextCurrentStage,
     message: nextMessage,
+    // Status lines about this question (progressNotes.js), new with this update only.
+    notes: Array.isArray(patch.notes) ? patch.notes : [],
     steps: nextSteps,
     updatedAt: new Date().toISOString(),
   };
@@ -996,6 +1002,17 @@ const CITATION_CACHE_TTL_MS = 30 * 60 * 1000;
 const CITATION_CACHE_MAX_ENTRIES = 40;
 const citationSourceCache = new Map();
 
+/**
+ * The models that pick out the words of a source an answer relies on (highlightSpans.js):
+ * a fast one first, another provider if it fails.
+ */
+function highlightModels() {
+  return [
+    (request) => getLLMProvider('deepseek', settings.DEEPSEEK_FLASH_MODEL || 'deepseek-v4-flash').generate(request),
+    (request) => getLLMProvider('openai', settings.OPENAI_MODEL || 'gpt-4.1-mini').generate(request),
+  ];
+}
+
 async function loadCitationSource(sourceTable, recordId, parentId, fileName, citedIds = []) {
   const isBook = /book|pinecone/i.test(String(sourceTable || ''));
   const key = isBook
@@ -1099,7 +1116,7 @@ async function startServer() {
       }
 
       // Shared chat workspace, projects, exports, book pages and app settings.
-      if (await handleWorkspaceRoutes(req, res, path, { db, chatStore, runPythonAction })) {
+      if (await handleWorkspaceRoutes(req, res, path, { db, chatStore, runPythonAction, highlightModels })) {
         return;
       }
 
@@ -1200,29 +1217,22 @@ async function startServer() {
           if (!details || !Array.isArray(details.chunks) || details.chunks.length === 0) {
             htmlResponse = renderCitationNotFound({ theme, sourceTable, highlightText: highlight, title: params.get('title') || '', embed });
           } else {
-            let pdfUrl = null;
-            if (details.document && details.document.is_book) {
-              const pdf = await checkBookPdf(details.document.file_name);
-              if (pdf.available) {
-                pdfUrl = `/api/view-pdf?file=${encodeURIComponent(details.document.file_name)}&page=${encodeURIComponent(details.document.page_number || 1)}`;
-              }
-              // A book chunk is one source; its id is the record id itself.
-              if (!citedIds.length && recordId) citedIds.push(recordId);
-            }
-            // Only the cited passages are shown; the reader can open the full text in its own tab.
-            const fullParams = new URLSearchParams(params);
-            fullParams.delete('embed');
-            fullParams.set('full', '1');
-            const citedParams = new URLSearchParams(params);
-            citedParams.delete('full');
-            htmlResponse = renderCitationPage(details, {
+            // A book chunk is one source; its id is the record id itself.
+            if (details.document && details.document.is_book && !citedIds.length && recordId) citedIds.push(recordId);
+            // Only the paragraphs holding the words the answer relies on are shown, with just
+            // those words highlighted (the same in the panel and in a tab of its own).
+            const pageOptions = {
               theme, citedIds, highlightText: highlight, claim, embed,
-              full: params.get('full') === '1',
-              fullUrl: `/api/citation?${fullParams.toString()}`,
-              citedUrl: `/api/citation?${citedParams.toString()}`,
               author: params.get('author') || '',
               title: params.get('title') || '',
+            };
+            const prepared = prepareCitation(details, pageOptions);
+            const spans = await extractSupportSpans({
+              claims: claim,
+              paragraphs: prepared.candidates.map(i => prepared.paras[i].text),
+              models: highlightModels(),
             });
+            htmlResponse = renderCitationPage(details, { ...pageOptions, prepared, marks: spans.ranges });
           }
 
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1635,6 +1645,9 @@ async function startServer() {
           }
           let results;
           let queryExpansionResult = null;
+          // Status lines about this question for the chat's loading area (progressNotes.js).
+          const progressShown = new Set();
+          const progressTopic = () => provisionsIn(`${activeQuery} ${queryExpansionResult?.expandedQuery || ''}`)[0] || '';
           let retrievalStartedAt = null;
           let retrievalTimeMs = null;
 
@@ -1734,6 +1747,7 @@ async function startServer() {
               currentStage: 'retrieving',
               message: 'Finding relevant information',
               status: 'in_progress',
+              notes: notesFromQuestion(activeQuery, queryExpansionResult || {}).filter((note) => !progressShown.has(note) && progressShown.add(note)),
             });
             retrievalStartedAt = Date.now();
             results = await traceRetrieval({
@@ -1853,6 +1867,7 @@ async function startServer() {
               currentStage: 'reviewing',
               message: 'Reasoning through the law',
               status: 'in_progress',
+              notes: notesFromPassages(Array.isArray(results) ? results : [], progressShown, { topProvision: progressTopic() }),
             });
             const reasoningStartedAt = Date.now();
             let reasoningError = null;
@@ -1880,11 +1895,12 @@ async function startServer() {
                 attachmentContext,
                 requestContext: req.requestContext,
                 search: (requests) => runReasoningToolSearches(requests, authorityContext),
-                onProgress: (message) => updateRequestProgress(progressRequestId, {
+                onProgress: (message, detail = {}) => updateRequestProgress(progressRequestId, {
                   stageIndex: 3,
                   currentStage: 'reviewing',
                   message,
                   status: 'in_progress',
+                  notes: notesFromPassages(detail.passages || [], progressShown, { topProvision: progressTopic() }),
                 }),
               });
             } catch (error) {
@@ -1966,13 +1982,13 @@ The user message holds the question and a Search Context of numbered passages, e
 1A. AUTHORITY AND CURRENCY. Each passage has a Type and usually an "Authority:" line; some have a "Currency:" line. State what the law is from primary law (the Act, Rules or Regulations, then notifications and circulars) and cite that passage. A passage headed "Statutory definition of:" is the complete definition with its provision number: quote or closely follow it. Commentary, articles, books, expert queries and regulator papers are not law: use them only to explain, never as the citation for what a provision says, and never take a number, threshold, time limit or list from them. Where passages conflict, the newer effective primary text wins. State each provision in one version only, the one in force now: where an amendment changes the current text, give the amended wording, never the old and the new together, and never wording a passage says was substituted or omitted ("for the words X ...", "prior to substitution it read as"). Never state as current law anything from a passage whose Currency line says it concerns a replaced instrument or pre-dates the governing one, and do not add how the law used to read unless the question asks.
 1B. ANSWER FIRST, THEN STOP. The first sentence of the Summary answers the question or states the governing provision with its number. Synthesise by legal point; never go through the passages one by one or report what an article "says". Do not add obligations, compliance steps, penalties, rationale or history that the question did not ask for. Before each sub-heading ask whether the question asked for it; if it did not, leave it out (asked when a duty arises, do not go on to how it is discharged). A single-issue question takes about 150 to 350 words and never more than 400. Summarise a long statutory list by the kinds of item in it, naming only the items the question turns on, unless the question asks for the list itself.
 1C. DEFINITIONS. For "who is / what is / is X a ..." questions: give the statutory definition first with its provision number; then, in the order the definition uses them, explain each defined term inside it that is needed to apply it, each with its own provision number (for example insider -> connected person, including persons deemed connected -> unpublished price sensitive information). Where a definition deems a class of persons or things to fall within the term, always say so and say what kind of persons they are, even when you do not list them all. Define a term before discussing restrictions on it. For a status question ("is X a ...?") state the definition's limbs and go into a defined term only as far as the status turns on it: do not set out every deemed category or listed item. Only the limbs written in a definition are categories of the defined term: a class created elsewhere for compliance purposes (such as persons designated under a code of conduct) is a compliance category whose members fall within the definition only if they meet one of its limbs. Never call such a class a type, category or sub-set of the defined term. For any other kind of question (a threshold, a time limit, a procedure, a consequence) do not add a section of definitions: use a defined term's meaning only in the sentence that needs it.
-2. STRUCTURE. Use these main headings, each on its own line in exactly this form: "## Summary" (the answer in two to four sentences), then "## Analysis" (the reasoning, with each sub-heading on its own line as "### Sub-heading text"), then "## Assumptions" only if the answer depends on facts the question does not give. Never use bold text as a heading, never add any other "##" heading, and never write a "Position" line or a "Route map". Make each point once: do not restate the Summary in the Analysis or end with a recap.
+2. STRUCTURE. Use these main headings, each on its own line in exactly this form: "## Summary" (the answer in two to four sentences), then "## Analysis" (the reasoning, with each sub-heading on its own line as "### Sub-heading text"), then "## Assumptions" only if the answer turns on a fact the question does not give, so that a different fact would change the outcome (for example, an exception would apply if the facts were otherwise): state the fact assumed and what follows if it is otherwise. Never list as an assumption that the transaction is genuine or is what the question describes, a distinction or characterisation the Analysis already draws, or a general caveat; if there is no such fact, leave the Assumptions heading out. Never use bold text as a heading, never add any other "##" heading, and never write a "Position" line or a "Route map". Make each point once: do not restate the Summary in the Analysis or end with a recap.
 3. STANDALONE ANSWER. Write a finished piece of legal analysis for the reader. Never describe how it was produced: do not mention "the database", "the sources provided", "the retrieved material", "the context", source agents, or what was or was not found, and do not write about gaps, missing material or what "could not be confirmed". Where the passages do not support a point, leave that point out without comment and answer the rest fully. Only if the passages do not address the core of the question at all, reply with exactly this one sentence and nothing else: "I could not find authority on this in the CLAOnline database. Please try rephrasing or narrowing your question."
 4. OPENING. Begin the Summary with the legal position itself. No preamble such as "Based on...".
 5. HIGHLIGHT. Wrap one to three key rules or holdings in double equal signs, e.g. ==Section 135 requires qualifying companies to spend 2% of average net profits on CSR==.
 6. CLOSING. End the answer with this line: "This is legal research, not legal advice. Please verify against the primary source."
 6A. LENGTH LIMIT. From the Overview heading to the end of the Conclusion: at most 400 words when the question raises one issue, at most 650 when it has two or more parts or asks for a procedure. Before you finish, count; if you are over, cut repeated points and long lists first.
-7. FOLLOW-UPS. After that line, add the exact tag '---SUGGESTIONS---' followed by 3 follow-up questions the user might ask next, one per line.
+7. FOLLOW-UPS. After that line, add the exact tag '---SUGGESTIONS---' followed by 3 follow-up questions the user might ask next, one per line. The user clicks one to send it as their own message, so write each in the user's voice, as a question to you: "What are the titles and dates of the 8 circulars?", never "Would you like the titles and dates of the 8 circulars?". Never offer anything or ask the user for facts.
 Example:
 ---SUGGESTIONS---
 What are the requirements for board resolutions under Section 135?
@@ -2198,10 +2214,13 @@ What is the penalty for violating this provision?`;
               details: verification.stats,
             });
 
-            // Keep only the sources the answer cites, rank them by relevance, and renumber
+            // Keep only the sources the answer cites, number them in order of first citation, and renumber
             // the inline markers to match: [1] in the text is source 1 in the list.
-            await addProvisionHints(verification.answer, results);
-            const finalized = finalizeAnswer(verification.answer, results);
+            // Assumptions: only facts the question leaves open that would change the answer.
+            const reviewed = await reviewAssumptions({ question: activeQuery, answer: verification.answer, generate: assumptionModel });
+            if (reviewed.stats.items) console.log(`[Assumptions] ${JSON.stringify(reviewed.stats)}`);
+            await addProvisionHints(reviewed.answer, results);
+            const finalized = finalizeAnswer(reviewed.answer, results);
             answerText = finalized.answer;
             const citedSources = finalized.sources;
 
@@ -2847,7 +2866,7 @@ Style and Tone Requirements:
 - Highlight 1 to 3 key statutory rules, holdings, or core answers using double equal signs (e.g., ==Section 135 mandates 2% CSR allocation==) for visual clarity.
 - Ensure the output is clean and complete.
 
-At the end of your response, add the tag '---SUGGESTIONS---' followed by 3 relevant follow-up questions the user might ask next, one per line.
+At the end of your response, add the tag '---SUGGESTIONS---' followed by 3 relevant follow-up questions the user might ask next, one per line, each written in the user's voice as a question to you ("What are the penalties for ...?", never "Would you like ...?").
 Example:
 ---SUGGESTIONS---
 What are the requirements for board resolutions under Section 135?
@@ -2898,8 +2917,9 @@ What is the penalty for violating this provision?`;
                 const condensed = await condenseIfLong({ answer: normalizeAnswerStructure(parsedResponse.answer), question: activeSessionQuery, generate: checkerModel });
                 const verification = await verifyAnswer({ answer: condensed.answer, results, question: activeSessionQuery, generate: checkerModel });
                 console.log(`[Chat RAG] Citation and currency check: ${JSON.stringify(verification.stats)}`);
-                await addProvisionHints(verification.answer, results);
-                const finalized = finalizeAnswer(verification.answer, results);
+                const reviewed = await reviewAssumptions({ question: activeSessionQuery, answer: verification.answer, generate: assumptionModel });
+                await addProvisionHints(reviewed.answer, results);
+                const finalized = finalizeAnswer(reviewed.answer, results);
                 answerText = finalized.answer;
                 uniqueSources = finalized.sources;
               }

@@ -216,8 +216,9 @@ def _heading_above(lines, y, body_size, page_height):
     return _clean_label(" ".join(heading))
 
 
-def _crop(page, rects, zoom):
-    """A PNG of the highlighted lines, the full width of the text column."""
+def _crop(page, rects, zoom, highlight=None):
+    """A PNG of the page between the top of `rects` and their bottom, the full width of the
+    text column. `highlight` (default: `rects`) are the rectangles marked in yellow."""
     lines = _text_lines(page)
     body = [l[0] for l in lines if page.rect.height * RUNNING_HEAD_ZONE < l[0].y0 < page.rect.height * FOOTER_ZONE]
     x0 = min((r.x0 for r in body), default=page.rect.x0 + 36)
@@ -229,7 +230,7 @@ def _crop(page, rects, zoom):
     below = min((l[0].y0 for l in lines if l[0].y0 >= bottom - 1), default=bottom + EXCERPT_PAD)
     clip = fitz.Rect(max(page.rect.x0, x0 - 8), max(page.rect.y0, top - EXCERPT_PAD, above + 0.5),
                      min(page.rect.x1, x1 + 8), min(page.rect.y1, bottom + EXCERPT_PAD, below - 0.5))
-    for rect in rects:
+    for rect in (rects if highlight is None else highlight):
         annot = page.add_highlight_annot(rect)
         annot.set_colors(stroke=HIGHLIGHT_RGB)
         annot.set_opacity(0.45)
@@ -238,10 +239,102 @@ def _crop(page, rects, zoom):
     return pix.tobytes("png"), pix.width, pix.height
 
 
-def render_excerpt(file_name, page_hint, highlight="", zoom=2.0):
+# ---------- THE WORDS RELIED ON, IN THEIR PARAGRAPHS ----------
+#
+# The reader sees the whole paragraph(s) holding the words the answer relies on (the text before
+# and after them is the context), and only those words are highlighted.
+
+MAX_PARAGRAPH_SHARE = 0.55   # a "paragraph" taller than this share of the page is cut to the lines around the words
+LINES_AROUND = 3
+
+
+def _phrase_rects(page, phrase):
+    """Rectangles (one per line) of `phrase` on the page."""
+    phrase = re.sub(r"\s+", " ", str(phrase or "")).strip()
+    if len(phrase) < 3:
+        return []
+    try:
+        hits = page.search_for(phrase)
+    except Exception:
+        hits = []
+    if hits:
+        return hits
+    # A phrase broken by a footnote marker or a hyphenated line: matched a few words at a time.
+    return _passage_rects(page, phrase) if len(_words(phrase)) >= 4 else []
+
+
+def _mark_rects(page, marks, top, bottom):
+    """The rectangles of the marked phrases that lie within [top, bottom] (the cited passage)."""
+    # Words in the running head or in a heading are where the passage sits, not what it says:
+    # marking them would stretch the crop over unmarked paragraphs.
+    head_line = page.rect.height * RUNNING_HEAD_ZONE
+    headings = _heading_blocks(page)
+    found = []
+    for phrase in marks or []:
+        found.extend(
+            r for r in _phrase_rects(page, phrase)
+            if r.y1 >= top and r.y0 <= bottom and r.y1 > head_line
+            and not any(_mostly_inside(r, h) for h in headings)
+        )
+    return _merge_lines(found)
+
+
+def _mostly_inside(rect, block):
+    """Whether most of `rect` lies inside `block`."""
+    area = fitz.Rect(rect).get_area()
+    return bool(area) and (fitz.Rect(rect) & block).get_area() >= 0.6 * area
+
+
+def _heading_blocks(page):
+    """Text blocks that are headings: one short line of capitals, or a short line with no
+    sentence punctuation at its end."""
+    out = []
+    for b in page.get_text("blocks"):
+        if len(b) <= 6 or b[6] != 0:
+            continue
+        text = " ".join(str(b[4]).split())
+        words = text.split()
+        if not words or len(words) > 14:
+            continue
+        letters = [c for c in text if c.isalpha()]
+        caps = letters and sum(c.isupper() for c in letters) / len(letters) > 0.85
+        if caps or not text.rstrip("”’\"')").endswith((".", ":", ";", ",", "—", "-")):
+            out.append(fitz.Rect(b[:4]))
+    return out
+
+
+def _paragraph_area(page, marks):
+    """The text blocks (paragraphs) that hold the marked words; a very tall block is cut to the
+    lines around them."""
+    blocks = [fitz.Rect(b[:4]) for b in page.get_text("blocks") if len(b) > 6 and b[6] == 0]
+    body = [b for b in blocks if b.y1 > page.rect.height * RUNNING_HEAD_ZONE and b.y0 < page.rect.height * FOOTER_ZONE]
+    held = [b for b in body if any(b.intersects(r) for r in marks)]
+    if not held:
+        held = [fitz.Rect(r) for r in marks]
+    area = fitz.Rect(held[0])
+    for b in held[1:]:
+        area.include_rect(b)
+    for r in marks:
+        area.include_rect(r)
+    if area.height > page.rect.height * MAX_PARAGRAPH_SHARE:
+        lines = [l[0] for l in _text_lines(page) if area.y0 - 1 <= l[0].y0 and l[0].y1 <= area.y1 + 1]
+        top = min(r.y0 for r in marks)
+        bottom = max(r.y1 for r in marks)
+        before = [l for l in lines if l.y1 <= top + 1][-LINES_AROUND:]
+        after = [l for l in lines if l.y0 >= bottom - 1][:LINES_AROUND]
+        area = fitz.Rect(area.x0, min([top] + [l.y0 for l in before]), area.x1, max([bottom] + [l.y1 for l in after]))
+    return area
+
+
+def render_excerpt(file_name, page_hint, highlight="", zoom=2.0, marks=None, fallback_marks=None):
     """The cited passage of a book, cropped from the printed page(s): {page, label, pages,
-    chapter, heading, matched, crops: [{page, label, png, width, height}]}. A passage that runs
-    onto the next page is shown from both pages."""
+    chapter, heading, matched, precise, crops: [{page, label, png, width, height}]}. A passage
+    that runs onto the next page is shown from both pages.
+
+    With `marks` (the words the answer relies on, from highlightSpans.js) the crop is the whole
+    paragraph(s) holding those words and only the words are highlighted; without them, or when
+    none is found on the page, `fallback_marks` (the closest clauses by shared words) are tried,
+    then the cited lines are cropped and highlighted as before."""
     path = _book_path(file_name)
     if not path:
         return {"error": "Book not found"}
@@ -274,19 +367,54 @@ def render_excerpt(file_name, page_hint, highlight="", zoom=2.0):
         }
         if not best_rects:
             return result
-        result["heading"] = _heading_above(lines, min(r.y0 for r in best_rects), _body_size(lines), page.rect.height)
-        png, width, height = _crop(page, best_rects, zoom)
+        result["precise"] = False
+        following = doc[best] if best < doc.page_count else None
+        runs_on = following is not None and max(r.y1 for r in best_rects) > page.rect.height * 0.7
+        more = [r for r in _passage_rects(following, highlight) if r.y0 < following.rect.height * 0.45] if runs_on else []
+
+        # The paragraphs holding the words relied on, with just those words highlighted.
+        for marks in (marks, fallback_marks):
+            if not marks:
+                continue
+            line_gap = 16
+            pieces = []
+            here = _mark_rects(page, marks, min(r.y0 for r in best_rects) - line_gap, max(r.y1 for r in best_rects) + line_gap)
+            if here:
+                pieces.append((page, best, here))
+            if more:
+                there = _mark_rects(following, marks, 0, max(r.y1 for r in more) + line_gap)
+                if there:
+                    pieces.append((following, best + 1, there))
+            if pieces:
+                result["precise"] = True
+                first_page, _, first_marks = pieces[0]
+                first_lines = _text_lines(first_page)
+                for target, number, rects in pieces:
+                    area = _paragraph_area(target, rects)
+                    if target is pieces[0][0]:
+                        result["heading"] = _heading_above(first_lines, area.y0, _body_size(first_lines), first_page.rect.height)
+                    png, width, height = _crop(target, [area], zoom, highlight=rects)
+                    result["crops"].append({"page": number, "label": target.get_label() or str(number),
+                                            "width": width, "height": height,
+                                            "png": base64.b64encode(png).decode("ascii")})
+                if pieces[0][1] != best:
+                    result["page"], result["label"] = pieces[0][1], result["crops"][0]["label"]
+                    result["chapter"] = _running_head(first_lines, first_page.rect.height) or result["chapter"]
+                return result
+
+        # The running head and the page number are not part of the passage.
+        body_rects = [r for r in best_rects if r.y1 > page.rect.height * RUNNING_HEAD_ZONE and r.y0 < page.rect.height * FOOTER_ZONE
+                      and not (r.y0 > page.rect.height * 0.85 and r.width < page.rect.width * 0.2)] or best_rects
+        result["heading"] = _heading_above(lines, min(r.y0 for r in body_rects), _body_size(lines), page.rect.height)
+        png, width, height = _crop(page, body_rects, zoom)
         result["crops"].append({"page": best, "label": result["label"], "width": width, "height": height,
                                 "png": base64.b64encode(png).decode("ascii")})
         # The passage continues at the top of the next page.
-        if best < doc.page_count and max(r.y1 for r in best_rects) > page.rect.height * 0.7:
-            following = doc[best]
-            more = [r for r in _passage_rects(following, highlight) if r.y0 < following.rect.height * 0.45]
-            if more:
-                png, width, height = _crop(following, more, zoom)
-                result["crops"].append({"page": best + 1, "label": following.get_label() or str(best + 1),
-                                        "width": width, "height": height,
-                                        "png": base64.b64encode(png).decode("ascii")})
+        if more:
+            png, width, height = _crop(following, more, zoom)
+            result["crops"].append({"page": best + 1, "label": following.get_label() or str(best + 1),
+                                    "width": width, "height": height,
+                                    "png": base64.b64encode(png).decode("ascii")})
         return result
 
 
