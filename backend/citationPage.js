@@ -3,12 +3,14 @@
  *
  * The page a reader sees when they open a cited source (beside the answer, or in its own tab).
  *
- * It shows ONLY what the answer relied on: the source's name and details at the top (case name,
- * citation, court, bench, date; author for articles), then, under the heading each belongs to
- * (the section of an Act, the Synopsis of a case, ...), the paragraphs that hold the words the
- * answer relies on. Those words alone are highlighted (highlightSpans.js finds them); a
- * paragraph of the cited passage with nothing highlighted is not shown, in the panel or in a
- * tab of its own. Judgments are set out as numbered paragraphs.
+ * The source's name and details sit at the top (case name, citation, court, bench, date; author
+ * for articles), then the WHOLE text of the record from top to bottom, with the words the answer
+ * relies on highlighted (highlightSpans.js finds them) and the page opened at the first of them.
+ * The reader can step from one highlighted passage to the next. Amendment footnote numbers in
+ * the text link to their footnotes, as they do on CLA Online. A case law whose index holds only
+ * the headnote is shown with the full judgment from the CLA Online API (withFullText).
+ * Judgments are set out as numbered paragraphs. (A book passage opened here, which only happens
+ * for old links, shows just the highlighted paragraphs.)
  *
  * The stored chunks of a record overlap and are cut mid-word, so the record's text is rebuilt
  * first and split into real paragraphs (for an Act: sections, sub-sections and provisos).
@@ -288,10 +290,22 @@ function overlaps(p, range) {
 // HTML
 // ---------------------------------------------------------------------------
 
+// The footnote numbers of the record being drawn that have a footnote to link to (set by
+// renderCitationPage while it draws one page; pages are drawn synchronously).
+let footnoteTargets = null;
+let footnoteRefsSeen = null;
+
+function footnoteMarker(number) {
+  if (!footnoteTargets || !footnoteTargets.has(number)) return `<sup class="fn">${number}</sup>`;
+  const first = !footnoteRefsSeen.has(number);
+  footnoteRefsSeen.add(number);
+  return `<sup class="fn"><a href="#fn-${number}"${first ? ` id="fnref-${number}"` : ''} title="Footnote ${number}">${number}</a></sup>`;
+}
+
 function decorate(text, kind) {
   return escapeHTML(kind === 'catchwords' ? text.replace(/\s+-\s+/g, ' – ') : text)
-    // "2[a term ...": the number of the amendment footnote, printed small.
-    .replace(/(^|[\s(“"])(\d{1,2})\[/g, '$1<sup class="fn">$2</sup>[')
+    // "2[a term ...": the number of the amendment footnote, printed small and linked to the footnote.
+    .replace(/(^|[\s(“"])(\d{1,3})\[/g, (_, lead, number) => `${lead}${footnoteMarker(number)}[`)
     // "[Paras 14 -16]": the paragraphs of the judgment a headnote comes from.
     .replace(/\[\s*(Paras?)\s*([^\]]{1,40}?)\s*\]/g, (_, word, refs) => `<span class="para-ref" title="Paragraphs of the judgment">${word === 'Para' ? 'Para' : 'Paras'} ${escapeHTML(refs.replace(/\s*-\s*/g, '–').replace(/&amp;/g, '&'))}</span>`)
     .replace(/\b(Held, (?:yes|no)\b)/g, '<strong class="held">$1</strong>');
@@ -331,6 +345,12 @@ function paragraphHTML(p, { ranges, numbered, word }) {
     return `<h3 class="doc-heading section-heading">${number ? `<span class="sec-no">${escapeHTML(`${word} ${number}`)}</span>` : ''}${escapeHTML(title)}</h3>`;
   }
   const cls = p.kind === 'para' ? 'para' : `para ${p.kind}`;
+  if (p.footnote) {
+    // An amendment footnote: its number links back to where the text refers to it.
+    const rest = p.text.replace(/^\d{1,3}\.\s*/, '');
+    const back = footnoteRefsSeen && footnoteRefsSeen.has(p.footnote) ? `<a class="fn-back" href="#fnref-${p.footnote}" title="Back to the text">${p.footnote}.</a>` : `<span class="fn-back">${p.footnote}.</span>`;
+    return `<div class="${cls} footnote" id="fn-${p.footnote}"><div class="ptext">${back} ${inlineHTML(rest, (ranges || []).map((r) => ({ start: r.start - (p.text.length - rest.length), end: r.end - (p.text.length - rest.length) })).filter((r) => r.start >= 0), p.kind)}</div></div>`;
+  }
   const body = inlineHTML(p.text, ranges, p.kind);
   if (numbered && p.number != null) {
     return `<div class="${cls} numbered"><span class="pnum" aria-label="Paragraph ${p.number}">${p.number}</span><div class="ptext">${body}</div></div>`;
@@ -420,6 +440,15 @@ const PAGE_STYLES = `
     .para.catchwords .held { color:var(--text); }
     .para-ref { display:inline-block; font:700 0.72rem/1.5 'Inter', system-ui, sans-serif; padding:0 7px; border-radius:999px; border:1px solid var(--border); background:var(--surface); color:var(--primary); white-space:nowrap; vertical-align:1px; }
     sup.fn { font:600 0.62em 'Inter', system-ui, sans-serif; color:var(--muted); margin-right:1px; }
+    sup.fn a { color:var(--primary); text-decoration:none; padding:0 1px; border-radius:3px; }
+    sup.fn a:hover { text-decoration:underline; }
+    .para.footnote { font-size:0.92em; color:var(--muted); scroll-margin-top:60px; }
+    .para.footnote .fn-back { font:700 0.8em 'Inter', system-ui, sans-serif; color:var(--primary); text-decoration:none; margin-right:4px; }
+    .para.footnote:target, sup.fn a:target { background:var(--primary-soft); border-radius:4px; }
+    .full-text-break { font:700 0.78rem 'Inter', system-ui, sans-serif; text-transform:uppercase; letter-spacing:0.08em; color:var(--primary); border-top:1px solid var(--border); padding-top:14px; margin:26px 0 12px; }
+    .content-body .ptext { text-align:justify; text-justify:inter-word; hyphens:auto; -webkit-hyphens:auto; }
+    .content-body.full .passage.cited { border-left:3px solid var(--cite-border); background:var(--cite-bg); padding:8px 12px 2px 14px; margin:6px 0 16px -17px; border-radius:0 8px 8px 0; }
+    @media (max-width:640px) { .content-body.full .passage.cited { margin-left:-12px; } }
     mark.claim-match { background:var(--claim-bg); color:var(--claim-text); padding:1px 2px; border-radius:3px; box-decoration-break:clone; -webkit-box-decoration-break:clone; }
     .section-heading + .para, .ctx + .para { margin-top:0.2em; }
     .page-label { font:700 0.72rem 'Inter', system-ui, sans-serif; text-transform:uppercase; letter-spacing:0.08em; color:var(--muted); margin:0 0 8px; }
@@ -483,6 +512,7 @@ const PAGE_SCRIPT = `
         var top = cited[position].getBoundingClientRect().top + window.pageYOffset - (embedded ? 52 : 120);
         // The first passage sits right under the heading: no jump needed.
         if (position === 0 && document.body.dataset.mode === 'cited') top = 0;
+        if (position === 0 && document.body.dataset.mode === 'full' && top < 200) top = 0;
         window.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
         update();
       }
@@ -570,7 +600,80 @@ function prepareCitation(details, options = {}) {
       p.page = at >= 0 ? chunks[at].page : null;
     }
   });
+  markFootnotes(paras, kind);
+  // Where the full judgment read from the CLA Online API starts (see withFullText).
+  const fullFrom = chunks.findIndex((c) => c.full_text_start);
+  if (fullFrom >= 0) {
+    const first = paras.find((p) => p.start >= ranges[fullFrom].start);
+    if (first) first.fullTextStart = true;
+  }
   return { doc, chunks, paras, candidates: candidateParagraphs(paras, kind), isBook, isCase, isLegislation, kind, table };
+}
+
+/**
+ * Amendment footnotes of an Act ("58. Substituted by the ... w.e.f. 03-12-2024"): each gets the
+ * number its marker in the text ("58[") links to. Only the first footnote of a number is a target.
+ */
+function markFootnotes(paras, kind) {
+  if (kind !== 'legislation') return;
+  const seen = new Set();
+  for (const p of paras) {
+    if (p.kind !== 'para' && p.kind !== 'section') continue;
+    const m = p.text.match(/^(\d{1,3})\.\s+\S/);
+    if (!m || seen.has(m[1]) || !AMENDMENT_NOTE.test(p.text)) continue;
+    if (!/^\d{1,3}\.\s+(?:Enforced|Substituted|Inserted|Omitted|Added|Renumbered|Re-?numbered|Amended|Deleted|Subs\.|Ins\.|Words?\b|The words\b|Proviso\b|Clause\b|Sub-section\b|Prior to|Vide|In\b|By\b|Notified|Notification|Corrected|Brought|Came|Ins|Sub)/i.test(p.text)) continue;
+    seen.add(m[1]);
+    p.kind = 'para';
+    p.footnote = m[1];
+  }
+}
+
+/**
+ * The record with its complete text from the CLA Online API (search worker action
+ * "record_full_text"), when the index holds less of it. Most case laws were indexed from their
+ * headnote only: the judgment is then shown below the headnote. When the API text already holds
+ * the indexed text, it replaces it, and the cited chunks are found in it by their words.
+ * @returns {{ details: Object, citedIds: string[] }}
+ */
+function withFullText(details, fullText, citedIds = []) {
+  const chunks = Array.isArray(details && details.chunks) ? details.chunks : [];
+  const apiText = String((fullText && fullText.text) || '').replace(/\r\n?/g, '\n').trim();
+  if (!chunks.length || !apiText) return { details, citedIds };
+  const indexed = collapse(chunks.map((c) => c.full_text || c.text).join(' '));
+  const api = collapse(apiText);
+  if (api.length < indexed.length * 1.3 + 400) return { details, citedIds };
+
+  // Pieces of about a chunk's length, cut at line breaks.
+  const pieces = [];
+  let buffer = '';
+  for (const line of apiText.split(/\n/)) {
+    if (buffer.length + line.length > 2400 && buffer) { pieces.push(buffer); buffer = ''; }
+    buffer += (buffer ? '\n' : '') + line;
+  }
+  if (buffer) pieces.push(buffer);
+  const probesOf = (text) => {
+    const c = collapse(text).toLowerCase();
+    return [0, 90, 180, 270].map((o) => c.slice(o, o + 60)).filter((x) => x.length >= 30);
+  };
+  const apiLower = api.toLowerCase();
+  const holdsIndexed = probesOf(chunks[0].full_text || chunks[0].text).some((x) => apiLower.includes(x));
+  const recordId = details.document && details.document.record_id;
+  const fullChunks = pieces.map((text, k) => ({ id: `full|${recordId}|${k}`, index: 100000 + k, text, full_text: text }));
+
+  if (holdsIndexed) {
+    const wanted = new Set(citedIds.map(String));
+    const mapped = new Set();
+    for (const chunk of chunks.filter((c) => wanted.has(String(c.id)))) {
+      const probes = probesOf(chunk.full_text || chunk.text);
+      fullChunks.forEach((piece) => {
+        const lower = collapse(piece.text).toLowerCase();
+        if (probes.some((x) => lower.includes(x))) mapped.add(piece.id);
+      });
+    }
+    return { details: { ...details, chunks: fullChunks, complete: true, full_text: 'replaced' }, citedIds: mapped.size ? [...mapped] : citedIds };
+  }
+  fullChunks[0].full_text_start = true;
+  return { details: { ...details, chunks: [...chunks, ...fullChunks], complete: true, full_text: 'appended' }, citedIds };
 }
 
 const MAX_CANDIDATE_CHARS = 11000;
@@ -664,6 +767,41 @@ function renderCitationPage(details, options = {}) {
   }
   const unmarked = !shown.some((i) => rangesAt.get(i).length);
 
+  const numbered = isCase;
+  let content = '';
+  let blockCount = 0;
+  const full = !isBook && options.full !== false;
+  if (full) {
+    // The whole record, top to bottom; each run of highlighted paragraphs is a cited passage
+    // the reader can step through, and the page opens at the first.
+    footnoteTargets = new Set(paras.filter((p) => p.footnote).map((p) => p.footnote));
+    footnoteRefsSeen = new Set();
+    try {
+      const shownSet = new Set(shown);
+      let open = false;
+      paras.forEach((p, i) => {
+        const isShown = shownSet.has(i);
+        if (open && (!isShown || p.fullTextStart)) { content += '</section>'; open = false; }
+        if (p.fullTextStart) content += `<div class="full-text-break">${isCase ? 'Full text of the judgment' : 'Full text'}</div>`;
+        if (isShown && !open) {
+          content += `<section class="passage cited"${blockCount === 0 ? ' id="cited-focus"' : ''}>`;
+          open = true;
+          // Name the provision the passage sits in when the text itself does not.
+          const ctx = isLegislation ? contextFor(paras, i, { isCase, isLegislation, word, sectionHint }) : null;
+          if (ctx && ctx.label && !content.includes(`sec-no">${escapeHTML(ctx.label)}<`)) {
+            content += `<h3 class="doc-heading section-heading"><span class="sec-no">${escapeHTML(ctx.label)}</span>${escapeHTML(ctx.text || '')}</h3>`;
+          }
+          blockCount += 1;
+        }
+        content += paragraphHTML(p, { ranges: rangesAt.get(i) || [], numbered, word });
+      });
+      if (open) content += '</section>';
+    } finally {
+      footnoteTargets = null;
+      footnoteRefsSeen = null;
+    }
+  }
+
   // Paragraphs under the same heading are shown together, under that heading.
   const blocks = [];
   for (const i of shown) {
@@ -677,9 +815,7 @@ function renderCitationPage(details, options = {}) {
     block.items.push(i);
   }
 
-  const numbered = isCase;
-  let content = '';
-  blocks.forEach((block, bi) => {
+  if (!full) blocks.forEach((block, bi) => {
     if (bi > 0) content += '<div class="gap" aria-hidden="true">• • •</div>';
     const { ctx } = block;
     const first = block.items[0];
@@ -719,13 +855,15 @@ function renderCitationPage(details, options = {}) {
     metaItem('Subject', !isBook && doc.subject && doc.subject !== doc.title ? collapse(doc.subject) : null),
   ].join('');
 
-  const many = blocks.length > 1;
+  const passageCount = full ? blockCount : blocks.length;
+  const many = passageCount > 1;
   const lead = unmarked
     ? (many ? 'Passages cited in the answer' : 'Passage cited in the answer')
     : 'Highlighted: the words the answer relies on';
+  const fullNote = full ? (details.full_text === 'appended' && isCase ? ' · headnote and full judgment' : ' · complete text') : '';
   const banner = '<div class="cite-banner">' +
-    `<span>${lead}</span>` +
-    (many ? `<span class="nav-actions"><span class="count" id="citedCount">Passage 1 of ${blocks.length}</span><button class="btn" id="prevCited" type="button" aria-label="Previous passage">&lsaquo;</button><button class="btn" id="nextCited" type="button" aria-label="Next passage">&rsaquo;</button></span>` : '') +
+    `<span>${lead}${fullNote ? `<span class="count">${escapeHTML(fullNote)}</span>` : ''}</span>` +
+    (many ? `<span class="nav-actions"><span class="count" id="citedCount">Passage 1 of ${passageCount}</span><button class="btn" id="prevCited" type="button" aria-label="Previous passage">&lsaquo;</button><button class="btn" id="nextCited" type="button" aria-label="Next passage">&rsaquo;</button></span>` : '') +
     '</div>';
 
   const body = `      <div class="header-bar">
@@ -735,9 +873,9 @@ function renderCitationPage(details, options = {}) {
       </div>
       ${meta ? `<div class="meta-grid">${meta}</div>` : ''}
       ${banner}
-      <div class="content-body">${content}</div>`;
+      <div class="content-body${full ? ' full' : ''}">${content}</div>`;
 
-  return pageShell({ title, theme: options.theme, body, typeLabel, embed: options.embed, mode: 'cited' });
+  return pageShell({ title, theme: options.theme, body, typeLabel, embed: options.embed, mode: full ? 'full' : 'cited' });
 }
 
 /**
@@ -756,6 +894,7 @@ function renderCitationNotFound({ theme, sourceTable, highlightText, title, embe
 }
 
 module.exports = {
+  withFullText,
   prepareCitation,
   renderCitationPage,
   renderCitationNotFound,

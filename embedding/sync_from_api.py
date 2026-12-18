@@ -951,6 +951,7 @@ class Syncer:
         # 3. Embed and upsert the new records.
         self.rep.phase(name, "embedding_new")
         ingested = []
+        changed_records = []
         for slice_ids in chunked(missing, DETAIL_SLICE):
             records = []
             for pid, row, err in self._download(spec, slice_ids, groups):
@@ -978,6 +979,7 @@ class Syncer:
                         ingested.append(pid)
                         stats["new_records"] += 1
                         stats["new_chunks"] += len(items)
+                        changed_records.append(items[0]["metadata"].get("record_id"))
                 except Exception as e:
                     self.rep.add_error(name, f"embedding/upsert of {len(records)} records failed: {e}")
             self.rep.flush()
@@ -1008,6 +1010,7 @@ class Syncer:
                         stats["stale_chunks_deleted"] += len(stale)
                     stats["updated_records"] += 1
                     stats["updated_chunks"] += len(items)
+                    changed_records.append(row["record_id"])
                 except Exception as e:
                     failed_updates.append(pid)
                     self.rep.add_error(name, f"refresh of record {pid}: {e}")
@@ -1045,6 +1048,17 @@ class Syncer:
         src_state["no_content"] = {pid: updated for pid, updated in no_content.items() if int(pid) not in known}
         src_state["last_synced_at"] = utc_now_iso()
         write_json_atomic(STATE_PATH, self.state)
+
+        # A legislation file added or re-read changes the date its text is amended up to
+        # (legislation_catalogue.json, which the answers state and check amendments against):
+        # its entry is rebuilt from the file's own chunks, nothing else is read.
+        if name == "Legislation" and changed_records:
+            try:
+                from build_legislation_catalogue import update_records
+                updated = update_records(self.store.index, [r for r in changed_records if r is not None])
+                log(f"[Legislation] Amendment dates refreshed for {len(updated)} file(s): {', '.join(sorted(updated))[:500]}")
+            except Exception as e:
+                self.rep.add_error(name, f"legislation catalogue not refreshed: {e}")
 
         stats["status"] = "completed_with_errors" if stats["errors"] else "completed"
         stats["duration_seconds"] = round(time.time() - started, 1)

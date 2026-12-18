@@ -259,12 +259,24 @@ function readJson(filePath, fallback) {
   }
 }
 
+function catalogueStamp() {
+  try {
+    return fs.statSync(path.resolve(__dirname, '../embedding/legislation_catalogue.json')).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 function getSupersededCatalogue() {
+  // Rebuilt when the nightly sync refreshes the amendment dates (legislation_catalogue.json).
+  const stamp = catalogueStamp();
+  if (catalogueCache && catalogueCache.stamp !== stamp) catalogueCache = null;
   if (!catalogueCache) {
     const labels = readJson(path.resolve(__dirname, '../embedding/legislation_labels.json'), {});
     const manual = readJson(path.resolve(__dirname, 'supersededInstruments.json'), { instruments: [] }).instruments || [];
     const legislation = readJson(path.resolve(__dirname, '../embedding/legislation_catalogue.json'), {});
     catalogueCache = buildSupersededCatalogue(labels, manual, new Date().getFullYear(), legislation);
+    catalogueCache.stamp = stamp;
   }
   return catalogueCache;
 }

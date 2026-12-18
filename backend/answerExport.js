@@ -105,7 +105,10 @@ function runXml({ text, bold, italic, superscript, color }, size = 24) {
     superscript ? '<w:vertAlign w:val="superscript"/>' : '',
     `<w:sz w:val="${size}"/>`,
   ].join('');
-  return `<w:r><w:rPr>${props}</w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+  const run = `<w:r><w:rPr>${props}</w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+  // A citation number links to its entry in the Sources list.
+  const n = superscript && (String(text).match(/^\[(\d+)\]$/) || [])[1];
+  return n ? `<w:hyperlink w:anchor="src_${n}" w:history="1">${run}</w:hyperlink>` : run;
 }
 
 function paragraphXml(runs, { size = 24, spacingAfter = 160, indent = 0, keepBold = false, italic = false, color = null } = {}) {
@@ -136,7 +139,8 @@ function documentXml({ question, answer: savedAnswer, sources: savedSources, exp
   if (sources && sources.length) {
     parts.push(paragraphXml([{ text: 'Sources' }], { size: 28, keepBold: true, spacingAfter: 100 }));
     for (const source of numbered(sources)) {
-      parts.push(paragraphXml([{ text: `[${source.number}]  ` , bold: true }, { text: sourceLine(source) }], { indent: 560, size: 22 }));
+      const mark = `<w:bookmarkStart w:id="${source.number}" w:name="src_${source.number}"/><w:bookmarkEnd w:id="${source.number}"/>`;
+      parts.push(paragraphXml([{ text: `[${source.number}]  ` , bold: true }, { text: sourceLine(source) }], { indent: 560, size: 22 }).replace('</w:pPr>', `</w:pPr>${mark}`));
     }
   }
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -159,7 +163,10 @@ async function answerToDocx({ question, answer, sources, exportedAt = new Date()
 function inlineHtml(text) {
   return inlineRuns(text).map((r) => {
     const t = escapeHtml(r.text);
-    if (r.superscript) return `<sup>${t}</sup>`;
+    if (r.superscript) {
+      const n = (r.text.match(/\d+/) || [])[0];
+      return n ? `<sup><a href="#src-${n}">${t}</a></sup>` : `<sup>${t}</sup>`;
+    }
     if (r.bold) return `<strong>${t}</strong>`;
     if (r.italic) return `<em>${t}</em>`;
     return t;
@@ -185,7 +192,7 @@ function answerToPrintHtml({ question, answer: savedAnswer, sources: savedSource
     else body.push(`<p${DISCLAIMER_RE.test(block.text) ? ' class="note"' : ''}>${inlineHtml(block.text)}</p>`);
   }
   closeList();
-  const sourceItems = numbered(sources).map((s) => `<li><span class="n">[${s.number}]</span> ${escapeHtml(sourceLine(s))}</li>`).join('');
+  const sourceItems = numbered(sources).map((s) => `<li id="src-${s.number}"><span class="n">[${s.number}]</span> ${escapeHtml(sourceLine(s))}</li>`).join('');
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>CLA Online — Research note</title>
 <style>
 @page { size: A4; margin: 22mm 20mm; }
@@ -194,7 +201,7 @@ header { border-bottom: 1px solid #d9d4c7; margin-bottom: 18px; padding-bottom: 
 header h1 { font-size: 18pt; margin: 0 0 4px; } header p { margin: 0; color: #6b665c; font-size: 10pt; font-style: italic; }
 .q { background: #f6f3ec; border-radius: 6px; padding: 10px 14px; margin: 0 0 18px; }
 h2 { font-size: 14pt; margin: 20px 0 6px; } h3 { font-size: 12.5pt; margin: 14px 0 4px; }
-sup { font-size: 8pt; color: #7a5c1e; } p.note { color: #7a7a7a; font-size: 9pt; margin-top: 18px; }
+sup { font-size: 8pt; color: #7a5c1e; } sup a { color: inherit; text-decoration: none; } .sources li:target { background: #fff3c4; } p.note { color: #7a7a7a; font-size: 9pt; margin-top: 18px; }
 blockquote { border-left: 3px solid #d9d4c7; margin: 8px 0; padding: 2px 12px; font-style: italic; }
 .sources { border-top: 1px solid #d9d4c7; margin-top: 22px; padding-top: 8px; font-size: 10.5pt; }
 .sources ol { list-style: none; padding: 0; } .sources li { margin: 0 0 4px; } .n { font-weight: bold; }

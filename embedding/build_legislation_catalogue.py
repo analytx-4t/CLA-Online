@@ -145,8 +145,35 @@ def _fetch(index, ids):
     for vector_id in ids:
         vector = vectors.get(vector_id)
         if vector is not None:
-            chunks.append(describe_db_chunk(vector_id, getattr(vector, "metadata", None) or {}))
+            chunks.append(describe_db_chunk(vector_id, getattr(vector, "metadata", None) or {}, keep_history=True))
     return chunks
+
+
+def update_records(index, record_ids):
+    """Rebuilds the catalogue entries of the files the given legislation records belong to (after
+    the nightly sync added or re-read them) and leaves every other entry as it is. Reads only
+    those records' chunks. Returns the file names updated."""
+    ids = []
+    for record_id in dict.fromkeys(str(r) for r in record_ids if r not in (None, "")):
+        for page in index.list(prefix=f"{ID_PREFIX}{record_id}|"):
+            ids.extend(str(getattr(item, "id", item)) for item in page)
+    if not ids:
+        return []
+    chunks = []
+    for start in range(0, len(ids), FETCH_BATCH):
+        chunks.extend(_fetch(index, ids[start:start + FETCH_BATCH]))
+    fresh = build_catalogue(chunks, get_legislation_labels())
+    try:
+        with open(CATALOGUE_PATH, encoding="utf-8") as f:
+            catalogue = json.load(f)
+    except Exception:
+        catalogue = {}
+    catalogue.update(fresh)
+    tmp_path = CATALOGUE_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(catalogue, f, ensure_ascii=False, indent=0, sort_keys=True)
+    os.replace(tmp_path, CATALOGUE_PATH)
+    return list(fresh)
 
 
 def main():

@@ -271,6 +271,7 @@ def get_legislation_labels():
 
 
 _LEGISLATION_CATALOGUE = None
+_LEGISLATION_CATALOGUE_MTIME = None
 _CATALOGUE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "legislation_catalogue.json")
 
 
@@ -278,13 +279,19 @@ def get_legislation_catalogue():
     """file name (lower case) -> {"year", "last_amended", ...}: the currency of each legislation
     file, read from the amendment notes in its text. Built by build_legislation_catalogue.py.
     Missing file: legislation is served without those two fields."""
-    global _LEGISLATION_CATALOGUE
-    if _LEGISLATION_CATALOGUE is None:
+    global _LEGISLATION_CATALOGUE, _LEGISLATION_CATALOGUE_MTIME
+    try:
+        mtime = os.path.getmtime(_CATALOGUE_PATH)
+    except OSError:
+        mtime = None
+    # Re-read when the nightly sync has refreshed it (the search worker runs for days).
+    if _LEGISLATION_CATALOGUE is None or (mtime is not None and mtime != _LEGISLATION_CATALOGUE_MTIME):
         try:
             with open(_CATALOGUE_PATH, encoding="utf-8") as f:
                 _LEGISLATION_CATALOGUE = json.load(f)
         except Exception:
             _LEGISLATION_CATALOGUE = {}
+        _LEGISLATION_CATALOGUE_MTIME = mtime
     return _LEGISLATION_CATALOGUE
 
 
@@ -318,9 +325,10 @@ def clean_title(source_table, title):
     return title
 
 
-def describe_db_chunk(vector_id, meta):
+def describe_db_chunk(vector_id, meta, keep_history=False):
     """One structured-index vector -> the fields the backend needs, with the legislation title
-    corrected and the context header separated from the passage text."""
+    corrected and the context header separated from the passage text. `keep_history` keeps the
+    amendment footnotes in the text (the source view shows the record whole, footnotes included)."""
     meta = meta or {}
     source_table = meta.get("source_table") or "Unknown"
     record_id = meta.get("record_id")
@@ -370,7 +378,7 @@ def describe_db_chunk(vector_id, meta):
         elif chunk_index == history["chunk"]:
             if history["offset"] <= 0:
                 amendment_history = True
-            else:
+            elif not keep_history:
                 header_part = chunk_text[:len(chunk_text) - len(body)] if chunk_text.endswith(body) else ""
                 body = body[:history["offset"]].rstrip()
                 chunk_text = header_part + body
@@ -709,6 +717,8 @@ def search_pinecone_books(query_vec, top_k=8):
 # the Act / Rules / Regulations, then notifications and circulars (where amendments live),
 # then case law, then editorial material (commentary and the CLA books). Articles fill what is left.
 PRIMARY_LAW_TOP_K = 12
+SECONDARY_TOP_K = 8
+SECONDARY_TABLES = ("CLASE_Commentary", "CLASE_Procedure_Details", "Articles", "Query")
 CANDIDATE_POOL_SIZE = 48
 CANDIDATE_POOL_QUOTAS = (
     ("legislation", 12),
@@ -787,6 +797,13 @@ def dual_retrieval(query_text, top_k_db=15, top_k_books=8, source_filter=None, i
                 continue
             db_searches.append((p_vec, PRIMARY_LAW_TOP_K, "Legislation"))
             db_searches.append((p_vec, PRIMARY_LAW_TOP_K, ["Notifications", "Circular"]))
+        # 4. Case law and the explanatory material (commentary, procedure notes, articles, expert
+        #    queries), each searched on its own: in the search across every table the statute's
+        #    many chunks take most places, and these were then missing from answers.
+        s_vec = embed_query(primary_texts[0]) if primary_texts else None
+        if s_vec is not None:
+            db_searches.append((s_vec, SECONDARY_TOP_K, "CaseLaws"))
+            db_searches.append((s_vec, SECONDARY_TOP_K, list(SECONDARY_TABLES)))
 
     tasks = [("db", s) for s in db_searches] + [("books", v) for v in book_searches]
 
@@ -1084,7 +1101,7 @@ def fetch_structured_document(source_table, record_id, focus_indices=None):
         if extra_filter:
             flt["chunk_index"] = extra_filter
         res = index.query(vector=_PROBE_VECTOR, top_k=MAX_DOCUMENT_CHUNKS, include_metadata=True, filter=flt)
-        return [describe_db_chunk(match.id, match.metadata) for match in (res.matches or [])]
+        return [describe_db_chunk(match.id, match.metadata, keep_history=True) for match in (res.matches or [])]
 
     described = query()
     if not described:
@@ -1128,7 +1145,7 @@ def fetch_structured_document(source_table, record_id, focus_indices=None):
     return {
         "document": {
             "title": first["doc_title"], "source_table": source_table, "record_id": first["record_id"],
-            "file_name": first["file_name"], "is_book": False,
+            "parent_id": first["parent_id"], "file_name": first["file_name"], "is_book": False,
             "category": first["category"], "subject": first["subject"], "sections": first["sections"],
             "law_title": first["law_title"], "instrument_type": first["instrument_type"],
             "citation": first["citation"], "court": first["court"], "judge": first["judge"],
@@ -1209,6 +1226,18 @@ def dispatch(payload):
     if action == "legislation_provisions":
         import legislation_sections
         return {"results": legislation_sections.provisions_for(payload.get("items") or [])}
+    if action == "newer_amendments":
+        import newer_amendments
+        return {"results": newer_amendments.newer_amendment_passages(payload.get("instruments") or [])}
+    if action == "record_full_text":
+        import full_text
+        return {"results": full_text.record_full_text(payload.get("source_table"), payload.get("parent_id"))}
+    if action == "book_window":
+        import book_pages
+        return {"results": book_pages.render_window(payload.get("file_name"), payload.get("page"),
+                                                    payload.get("highlight") or "", payload.get("zoom") or 1.6,
+                                                    payload.get("marks") or None,
+                                                    payload.get("fallback_marks") or None)}
     if action == "locate_book_passage":
         import book_pages
         return {"results": book_pages.locate_passage(payload.get("file_name"), payload.get("page"),

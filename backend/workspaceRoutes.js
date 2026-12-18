@@ -14,10 +14,10 @@
  *   POST   /api/chat/sessions/:id/truncate         { message_id }  (edit & resend, regenerate)
  *   GET    /api/chat/sessions/:id/export           the chat as Markdown
  *   GET    /api/chat/messages/:id/export?format=docx|pdf|html   one answer with its citations (Word, PDF file, print page)
- *   POST   /api/chat/messages/:id/feedback         { rating: 'up'|'down'|null, comment? }
+ *   POST   /api/chat/messages/:id/feedback         { rating: 'up'|'down'|null, comment?, categories? } (detailed: to the admin Feedback Logs)
  *   GET    /api/projects    POST /api/projects { name }
  *   PATCH  /api/projects/:id { name }   DELETE /api/projects/:id
- *   GET    /api/book-view?file=&page=&q=           the cited passage of a book only (cropped from the page), no download
+ *   GET    /api/book-view?file=&page=&q=           the cited book page (highlighted) with the page either side, no download
  *   GET    /api/book-page.png?file=&page=&cited=&q=  one rendered book page
  */
 
@@ -25,6 +25,7 @@ const fs = require('fs');
 const path = require('path');
 const { answerToDocx, answerToPrintHtml, exportFileName, chatToPlainText } = require('./answerExport');
 const { extractSupportSpans, rangesToPhrases, lexicalSpans, claimsFrom } = require('./highlightSpans');
+const { recordAnswerFeedback } = require('./feedbackLearning');
 
 const ATTACHMENTS_ENABLED = String(process.env.ATTACHMENTS_ENABLED || 'false').toLowerCase() === 'true';
 // How far a reader may page away from the cited page in the book viewer.
@@ -132,45 +133,51 @@ function clampPage(page, cited, total) {
 }
 
 /**
- * The cited passage of a book and nothing else: the book's name, author and edition, the
- * chapter and heading the passage sits under, then the highlighted lines cropped from the
- * printed page. When the printed lines cannot be matched, the cited text is shown instead.
+ * The cited page of a book as printed, with the page before and the page after it: the book's
+ * name, author and edition, the chapter and heading the passage sits under, then the three pages.
+ * The view opens on the cited page at the highlighted words. When the printed page cannot be
+ * rendered, the cited text is shown instead.
  */
-function bookViewHtml({ book, fileName, excerpt, query, embed, theme }) {
+function bookViewHtml({ book, fileName, view, query, embed, theme }) {
   const title = book ? book.title : String(fileName || '').replace(/\.pdf$/i, '').replace(/_PRINT.*$/i, '').replace(/_/g, ' ');
   const author = book && book.author ? book.author : '';
   const details = book ? [book.edition ? `${book.edition} edition` : '', book.publisher || ''].filter(Boolean).join(' · ') : '';
-  const ex = { ...(excerpt || {}) };
+  const ex = { ...(view || {}) };
   const same = (a, b) => String(a || '').toLowerCase().replace(/[^a-z0-9]+/g, '') === String(b || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
   // On front-matter pages the running head is only the book's own title.
   if (same(ex.chapter, title) || same(ex.chapter, author)) ex.chapter = '';
-  const crops = Array.isArray(ex.crops) ? ex.crops : [];
-  const pageLabels = [...new Set(crops.map((c) => c.label))];
-  const pageText = pageLabels.length ? `Page${pageLabels.length > 1 ? 's' : ''} ${pageLabels.join('–')}` : (ex.label ? `Page ${ex.label}` : '');
+  const pages = Array.isArray(ex.window) ? ex.window : [];
+  const cited = pages.find((p) => p.cited) || null;
   const dark = theme === 'dark';
-  const passage = crops.length
-    ? crops.map((c) => `<img class="crop" alt="Cited passage, page ${escapeHtml(c.label)}" src="data:image/png;base64,${c.png}" width="${c.width}" height="${c.height}" draggable="false">`).join('')
+  const pagesHtml = pages.length
+    ? pages.map((p) => `<figure class="page${p.cited ? ' cited' : ''}" id="${p.cited ? 'cited-page' : `page-${p.page}`}" data-hit="${p.first_hit == null ? '' : p.first_hit}">
+      <figcaption>${p.cited ? '<span class="tag">Cited page</span>' : ''}Page ${escapeHtml(p.label)}</figcaption>
+      <img alt="Page ${escapeHtml(p.label)}${p.cited ? ', with the cited words highlighted' : ''}" src="data:image/png;base64,${p.png}" width="${p.width}" height="${p.height}" draggable="false">
+    </figure>`).join('')
     : `<blockquote class="text">${escapeHtml(String(query || '').replace(/\s+/g, ' ').trim()) || 'The cited passage could not be shown.'}</blockquote>`;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(title)}${pageText ? ` — ${escapeHtml(pageText)}` : ''} | CLA Online</title>
+<title>${escapeHtml(title)}${cited ? ` — Page ${escapeHtml(cited.label)}` : ''} | CLA Online</title>
 <style>
-  :root { --bg:${dark ? '#171717' : '#ffffff'}; --card:${dark ? '#1f1f1f' : '#fffdf8'}; --ink:${dark ? '#f4f4f4' : '#1f1d1a'}; --muted:${dark ? '#a3a3a3' : '#6d675d'}; --line:${dark ? 'rgba(255,255,255,.1)' : '#e8e1d2'}; --accent:${dark ? '#27b36a' : '#0C8742'}; --mark:#e0b400; }
+  :root { --bg:${dark ? '#171717' : '#ffffff'}; --card:${dark ? '#1f1f1f' : '#f6f4ef'}; --ink:${dark ? '#f4f4f4' : '#1f1d1a'}; --muted:${dark ? '#a3a3a3' : '#6d675d'}; --line:${dark ? 'rgba(255,255,255,.1)' : '#e8e1d2'}; --accent:${dark ? '#27b36a' : '#0C8742'}; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--ink); font-family:"Times New Roman", Times, serif; }
-  main { max-width:${embed ? 'none' : '820px'}; margin:0 auto; padding:${embed ? '16px 20px 24px' : '32px 24px'}; }
+  main { max-width:${embed ? 'none' : '860px'}; margin:0 auto; padding:${embed ? '14px 16px 24px' : '32px 24px'}; }
   .kicker { font:700 11px/1 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); background:${dark ? 'rgba(39,179,106,.12)' : 'rgba(12,135,66,.08)'}; display:inline-block; padding:4px 9px; border-radius:6px; }
   h1 { font-size:${embed ? '20px' : '26px'}; margin:10px 0 4px; line-height:1.25; }
   .author { font:600 15px/1.4 Inter, system-ui, sans-serif; }
   .details { color:var(--muted); font:500 13px/1.5 Inter, system-ui, sans-serif; margin-top:2px; }
-  .where { margin:18px 0 10px; padding-top:14px; border-top:1px solid var(--line); font-family:Inter, system-ui, sans-serif; }
+  .where { margin:14px 0 6px; padding-top:12px; border-top:1px solid var(--line); font-family:Inter, system-ui, sans-serif; }
   .where .label { font:700 11px/1.4 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); }
-  .where .chapter { font:italic 15px/1.45 "Times New Roman", Times, serif; color:var(--muted); margin:3px 0 8px; }
+  .where .chapter { font:italic 15px/1.45 "Times New Roman", Times, serif; color:var(--muted); margin:3px 0 6px; }
   .where .heading { font:700 15px/1.4 Inter, system-ui, sans-serif; margin:2px 0 0; }
-  .passage { background:var(--card); border-left:3px solid var(--line); border-radius:0 10px 10px 0; padding:12px 14px; margin-top:12px; }
-  .passage .page { font:700 11px/1 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin-bottom:10px; }
-  .crop { display:block; width:100%; height:auto; border-radius:4px; background:#fff; user-select:none; -webkit-user-drag:none; pointer-events:none; ${dark ? 'filter:brightness(.92);' : ''} }
-  .crop + .crop { margin-top:10px; border-top:1px dashed var(--line); padding-top:10px; }
-  .text { margin:0; font-size:17px; line-height:1.7; }
+  .jump { position:sticky; top:0; z-index:2; display:flex; justify-content:space-between; align-items:center; gap:10px; background:var(--bg); padding:8px 0; border-bottom:1px solid var(--line); font:600 13px/1.4 Inter, system-ui, sans-serif; color:var(--muted); }
+  .jump button { font:600 13px Inter, system-ui, sans-serif; border:1px solid var(--line); background:transparent; color:var(--accent); border-radius:8px; padding:5px 10px; cursor:pointer; }
+  .page { margin:16px 0 0; background:var(--card); border-radius:10px; padding:10px; border:1px solid var(--line); scroll-margin-top:52px; }
+  .page.cited { border-color:var(--accent); box-shadow:0 0 0 2px ${dark ? 'rgba(39,179,106,.25)' : 'rgba(12,135,66,.15)'}; }
+  .page figcaption { font:700 11px/1 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin:2px 2px 10px; display:flex; gap:8px; align-items:center; }
+  .page .tag { color:#fff; background:var(--accent); border-radius:4px; padding:3px 6px; letter-spacing:.06em; }
+  .page img { display:block; width:100%; height:auto; border-radius:4px; background:#fff; user-select:none; -webkit-user-drag:none; pointer-events:none; ${dark ? 'filter:brightness(.92);' : ''} }
+  .text { margin:14px 0 0; font-size:17px; line-height:1.7; }
   .note { color:var(--muted); font:500 12px/1.5 Inter, system-ui, sans-serif; margin-top:14px; }
   @media print { body { display:none; } }
 </style></head>
@@ -184,12 +191,27 @@ function bookViewHtml({ book, fileName, excerpt, query, embed, theme }) {
     ${ex.chapter ? `<div class="label">Chapter</div><div class="chapter">${escapeHtml(ex.chapter)}</div>` : ''}
     ${ex.heading ? `<div class="label">Heading</div><div class="heading">${escapeHtml(ex.heading)}</div>` : ''}
   </div>` : ''}
-  <section class="passage">
-    ${pageText ? `<div class="page">${escapeHtml(pageText)}</div>` : ''}
-    ${passage}
-  </section>
-  <p class="note">${ex.precise ? 'Only the paragraphs the answer draws on are shown; the words it relies on are highlighted.' : 'Only the passage cited in the answer is shown.'}</p>
+  ${cited ? `<div class="jump"><span>Page ${escapeHtml(cited.label)}, with the page before and after it</span><button type="button" id="toCited">Go to the highlighted text</button></div>` : ''}
+  ${pagesHtml}
+  <p class="note">${cited ? 'The words the answer relies on are highlighted on the cited page.' : 'Only the passage cited in the answer is shown.'}</p>
 </main>
+<script>
+(function () {
+  var page = document.getElementById('cited-page');
+  if (!page) return;
+  function go(smooth) {
+    var img = page.querySelector('img');
+    var hit = parseFloat(page.getAttribute('data-hit'));
+    var top = page.getBoundingClientRect().top + window.pageYOffset - 56;
+    if (img && !isNaN(hit)) top = img.getBoundingClientRect().top + window.pageYOffset + img.clientHeight * hit - 120;
+    window.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
+  }
+  go(false);
+  window.addEventListener('load', function () { go(false); });
+  var button = document.getElementById('toCited');
+  if (button) button.addEventListener('click', function () { go(true); });
+})();
+</script>
 </body></html>`;
 }
 
@@ -200,7 +222,7 @@ function bookViewHtml({ book, fileName, excerpt, query, embed, theme }) {
 /**
  * @returns {Promise<boolean>} true when the request was handled here
  */
-async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonAction, highlightModels = () => [] }) {
+async function handleWorkspaceRoutes(req, res, pathname, { db = null, chatStore, runPythonAction, highlightModels = () => [], feedbackModels = () => [] }) {
   const method = req.method;
   try {
     if (pathname === '/api/app-config' && method === 'GET') {
@@ -333,7 +355,17 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
     m = pathname.match(/^\/api\/chat\/messages\/([^/]+)\/feedback$/);
     if (m && method === 'POST') {
       const body = await readBody(req);
-      const ok = await chatStore.setFeedback(decodeURIComponent(m[1]), { rating: body.rating, comment: body.comment });
+      const messageId = decodeURIComponent(m[1]);
+      const comment = String(body.comment || '').trim();
+      const categories = Array.isArray(body.categories) ? body.categories : [];
+      // Feedback with words or ticked problems goes to the admin Feedback Logs with the trace of
+      // the answer and what the system learns from it (feedbackLearning.js). Never used to answer.
+      if ((comment || categories.length) && db) {
+        const id = await recordAnswerFeedback({ db, chatStore, messageId, rating: body.rating, comment, categories, models: feedbackModels() });
+        sendJson(res, id ? 200 : 404, id ? { saved: true, feedback_id: id } : { error: 'Answer not found.' });
+        return true;
+      }
+      const ok = await chatStore.setFeedback(messageId, { rating: body.rating, comment });
       sendJson(res, ok ? 200 : 404, ok ? { saved: true } : { error: 'Answer not found.' });
       return true;
     }
@@ -385,19 +417,19 @@ async function handleWorkspaceRoutes(req, res, pathname, { chatStore, runPythonA
           // If the model's words are only a heading or the running head, the closest clauses.
           fallbackMarks = rangesToPhrases(query, lexicalSpans(query, claimsFrom(claim), { minShared: 2, minPrecision: 0.2, max: 2 }));
         }
-        const key = `excerpt|${fileName}|${page}|${query}|${marks.join('|')}|${fallbackMarks.join('|')}`;
-        let excerpt = imageCache.get(key);
-        if (!excerpt) {
+        const key = `window|${fileName}|${page}|${query}|${marks.join('|')}|${fallbackMarks.join('|')}`;
+        let view = imageCache.get(key);
+        if (!view) {
           try {
-            excerpt = await runPythonAction({ action: 'book_excerpt', file_name: fileName, page, highlight: query, zoom: 2.0, marks, fallback_marks: fallbackMarks }, { timeoutMs: 30000 });
-            if (excerpt && !excerpt.error) cacheImage(key, excerpt);
+            view = await runPythonAction({ action: 'book_window', file_name: fileName, page, highlight: query, zoom: 1.6, marks, fallback_marks: fallbackMarks }, { timeoutMs: 30000 });
+            if (view && !view.error) cacheImage(key, view);
           } catch (error) {
-            console.warn('[Book view] Passage not rendered:', error.message);
-            excerpt = null;
+            console.warn('[Book view] Pages not rendered:', error.message);
+            view = null;
           }
         }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'SAMEORIGIN' });
-        res.end(bookViewHtml({ book, fileName, excerpt: excerpt && !excerpt.error ? excerpt : null, query, embed: params.get('embed') === '1', theme: params.get('theme') }));
+        res.end(bookViewHtml({ book, fileName, view: view && !view.error ? view : null, query, embed: params.get('embed') === '1', theme: params.get('theme') }));
         return true;
       }
 

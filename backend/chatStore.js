@@ -301,12 +301,16 @@ function createChatStore(db, { generateTitle = null } = {}) {
     return docs[0] ? docs[0].content : '';
   }
 
-  async function setFeedback(messageId, { rating = null, comment = '' } = {}) {
+  async function setFeedback(messageId, { rating = null, comment = '', categories = [] } = {}) {
     if (!isValidId(messageId)) return false;
     const value = rating === 'up' || rating === 'down' ? rating : null;
+    const text = cleanText(comment, 4000);
+    const cats = Array.isArray(categories) ? categories.map((c) => cleanText(c, 40)).filter(Boolean).slice(0, 8) : [];
+    // A detailed comment is kept even without a thumbs rating.
+    const keep = value || text || cats.length;
     const result = await messages.updateOne(
       { message_id: messageId, role: 'assistant' },
-      { $set: { 'metadata.feedback': value ? { rating: value, comment: cleanText(comment, 2000), at: nowIso() } : null } }
+      { $set: { 'metadata.feedback': keep ? { rating: value, comment: text, categories: cats, detailed: Boolean(text || cats.length), at: nowIso() } : null } }
     );
     return result.matchedCount > 0;
   }

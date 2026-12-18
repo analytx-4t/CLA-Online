@@ -418,8 +418,110 @@ def render_excerpt(file_name, page_hint, highlight="", zoom=2.0, marks=None, fal
         return result
 
 
+# ---------- THE CITED PAGE WITH THE PAGES EITHER SIDE ----------
+#
+# The reader sees the cited page whole, as printed, with the words the answer relies on
+# highlighted, plus the page before and the page after it for context. Never more: the book
+# itself is not sent.
+
+WINDOW_PAGES_BEFORE = 1
+WINDOW_PAGES_AFTER = 1
+
+
+def render_window(file_name, page_hint, highlight="", zoom=1.6, marks=None, fallback_marks=None):
+    """{page, label, pages, chapter, heading, precise, matched, window: [{page, label, cited,
+    width, height, first_hit, png}]}: the cited page (located as render_excerpt does) and its
+    neighbours, rendered whole. On the cited page the marked words are highlighted (else the
+    closest clauses, else the cited lines); `first_hit` is where the first highlight starts, as
+    a share of the page height, so the viewer can open the page there."""
+    path = _book_path(file_name)
+    if not path:
+        return {"error": "Book not found"}
+    try:
+        hint = int(page_hint)
+    except (TypeError, ValueError):
+        hint = 1
+    zoom = max(1.0, min(float(zoom or 1.6), MAX_ZOOM))
+    with fitz.open(path) as doc:
+        if not 1 <= hint <= doc.page_count:
+            return {"error": "Page out of range"}
+        best, best_rects = hint, []
+        if highlight:
+            for number in [hint, hint + 1, hint - 1, hint + 2]:
+                if 1 <= number <= doc.page_count:
+                    rects = _passage_rects(doc[number - 1], highlight)
+                    if len(rects) > len(best_rects):
+                        best, best_rects = number, rects
+        page = doc[best - 1]
+        lines = _text_lines(page)
+        marked = {}
+        precise = False
+        if best_rects:
+            following = doc[best] if best < doc.page_count else None
+            runs_on = following is not None and max(r.y1 for r in best_rects) > page.rect.height * 0.7
+            more = [r for r in _passage_rects(following, highlight) if r.y0 < following.rect.height * 0.45] if runs_on else []
+            line_gap = 16
+            for candidate in (marks, fallback_marks):
+                if not candidate:
+                    continue
+                here = _mark_rects(page, candidate, min(r.y0 for r in best_rects) - line_gap, max(r.y1 for r in best_rects) + line_gap)
+                there = _mark_rects(following, candidate, 0, max(r.y1 for r in more) + line_gap) if more else []
+                if here or there:
+                    if here:
+                        marked[best] = here
+                    if there:
+                        marked[best + 1] = there
+                    precise = True
+                    break
+            if not marked:
+                body = [r for r in best_rects if r.y1 > page.rect.height * RUNNING_HEAD_ZONE and r.y0 < page.rect.height * FOOTER_ZONE
+                        and not (r.y0 > page.rect.height * 0.85 and r.width < page.rect.width * 0.2)] or best_rects
+                marked[best] = body
+                if more:
+                    marked[best + 1] = more
+        first_rects = marked.get(best) or best_rects
+        result = {
+            "page": best,
+            "label": page.get_label() or str(best),
+            "pages": doc.page_count,
+            "chapter": _running_head(lines, page.rect.height),
+            "heading": _heading_above(lines, min(r.y0 for r in first_rects), _body_size(lines), page.rect.height) if first_rects else "",
+            "matched": bool(best_rects),
+            "precise": precise,
+            "window": [],
+        }
+        for number in range(max(1, best - WINDOW_PAGES_BEFORE), min(doc.page_count, best + WINDOW_PAGES_AFTER) + 1):
+            pg = doc[number - 1]
+            rects = marked.get(number) or []
+            for rect in rects:
+                annot = pg.add_highlight_annot(rect)
+                annot.set_colors(stroke=HIGHLIGHT_RGB)
+                annot.set_opacity(0.45)
+                annot.update()
+            pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), annots=True, alpha=False)
+            result["window"].append({
+                "page": number,
+                "label": pg.get_label() or str(number),
+                "cited": number == best,
+                "width": pix.width,
+                "height": pix.height,
+                "first_hit": round(min(r.y0 for r in rects) / pg.rect.height, 4) if rects else None,
+                "png": base64.b64encode(pix.tobytes("png")).decode("ascii"),
+            })
+        return result
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
+    if len(sys.argv) > 1 and sys.argv[1] == "--window":
+        out = render_window(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
+        for item in out.get("window", []):
+            png = item.pop("png")
+            if len(sys.argv) > 5:
+                with open(f"{sys.argv[5]}_{item['page']}.png", "wb") as f:
+                    f.write(base64.b64decode(png))
+        print(out)
+        sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1] == "--excerpt":
         out = render_excerpt(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
         for i, crop in enumerate(out.get("crops", [])):

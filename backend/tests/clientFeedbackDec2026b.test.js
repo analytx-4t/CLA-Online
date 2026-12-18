@@ -19,8 +19,8 @@ const caseDetails = {
   ].map(same),
 };
 
-test('a judgment shows only the paragraphs holding the words relied on, as numbered paragraphs, with court and bench', () => {
-  const html = renderCitationPage(caseDetails, { citedIds: ['CaseLaws|1|0'], claim: 'The onus is on the accused to rebut the presumption.' });
+test('the cited-only view of a judgment shows only the paragraphs holding the words relied on, as numbered paragraphs, with court and bench', () => {
+  const html = renderCitationPage(caseDetails, { citedIds: ['CaseLaws|1|0'], claim: 'The onus is on the accused to rebut the presumption.', full: false });
   assert.match(html, /Supreme Court of India/);
   assert.match(html, /R Banumathi, Indira Banerjee/);
   assert.match(html, /class="pnum"[^>]*>3</);
@@ -29,10 +29,15 @@ test('a judgment shows only the paragraphs holding the words relied on, as numbe
   assert.doesNotMatch(html, /Unrelated editorial comment/, 'text that was not cited is not shown');
   assert.doesNotMatch(html, /conviction of the respondent/);
   assert.doesNotMatch(html, /Read the full/, 'there is no full-text view');
-  // A link from an older chat that asks for the full text gets the same view.
-  const full = renderCitationPage(caseDetails, { citedIds: ['CaseLaws|1|0'], claim: 'The onus is on the accused to rebut the presumption.', full: true });
-  assert.doesNotMatch(full, /Unrelated editorial comment/);
-  assert.doesNotMatch(full, /Synopsis/);
+});
+
+test('by default a non-book source shows its whole text, top to bottom, opened at the cited passage', () => {
+  const html = renderCitationPage(caseDetails, { citedIds: ['CaseLaws|1|0'], claim: 'The onus is on the accused to rebut the presumption.' });
+  assert.match(html, /Unrelated editorial comment/, 'the rest of the record is shown');
+  assert.match(html, /conviction of the respondent/);
+  assert.match(html, /<section class="passage cited" id="cited-focus">/);
+  assert.match(html, /<mark class="claim-match">The onus would still be on the accused\.?<\/mark>/);
+  assert.ok(html.indexOf('cited-focus') < html.indexOf('Unrelated editorial comment'));
 });
 
 test('a cited part of an Act is shown under its section heading, with only the words relied on marked', () => {
@@ -43,13 +48,13 @@ test('a cited part of an Act is shown under its section heading, with only the w
       { id: 'L|1|1', text: '(b) the payee makes a demand for the payment by giving a notice in writing within thirty days. 139. Presumption in favour of holder\nIt shall be presumed that the holder of a cheque received it for the discharge of a debt.' },
     ],
   };
-  const html = renderCitationPage(details, { citedIds: ['L|1|1'], claim: 'The payee must give a written notice of demand within thirty days.' });
+  const html = renderCitationPage(details, { citedIds: ['L|1|1'], claim: 'The payee must give a written notice of demand within thirty days.', full: false });
   assert.match(html, /<span class="sec-no">Section 138<\/span>Dishonour of cheque for insufficiency of funds/);
   assert.match(html, /<mark class="claim-match">[^<]*notice in writing within thirty days/);
   assert.doesNotMatch(html, /Where any cheque drawn/, 'a paragraph with nothing highlighted is not shown');
   assert.doesNotMatch(html, /It shall be presumed/);
 
-  const presumption = renderCitationPage(details, { citedIds: ['L|1|1'], claim: 'It is presumed that the holder received the cheque for the discharge of a debt.' });
+  const presumption = renderCitationPage(details, { citedIds: ['L|1|1'], claim: 'It is presumed that the holder received the cheque for the discharge of a debt.', full: false });
   assert.match(presumption, /<span class="sec-no">Section 139<\/span>Presumption in favour of holder/);
   assert.doesNotMatch(presumption, /the payee makes a demand/);
 });
@@ -62,7 +67,7 @@ test('a rule heading run into the text is found, with its amendment footnote ("3
       { id: 'L|2|1', text: '(f) a copy of the contract for the payment of commission is delivered to the Registrar at the time of delivery of the prospectus for registration. 3[14. Private placement. 1. For the purposes of sub-section (2) and sub-section (3) of section 42, a company shall not make an offer or invitation to subscribe to securities through private placement unless the proposal has been previously approved by the shareholders of the company, by a special resolution for each of the offers or invitations:\nProvided that in the explanatory statement annexed to the notice, the following disclosure shall be made.' },
     ],
   };
-  const html = renderCitationPage(details, { citedIds: ['L|2|1'], title: 'Companies (Prospectus and Allotment of Securities) Rules, 2014, Rule 14', claim: 'A private placement needs prior approval of the shareholders by special resolution.' });
+  const html = renderCitationPage(details, { citedIds: ['L|2|1'], title: 'Companies (Prospectus and Allotment of Securities) Rules, 2014, Rule 14', claim: 'A private placement needs prior approval of the shareholders by special resolution.', full: false });
   assert.match(html, /<span class="sec-no">Rule 14<\/span>Private placement/);
   assert.doesNotMatch(html, /dematerialised/, 'the demat rule above it is not shown or named');
   assert.doesNotMatch(html, /payment of commission/, 'the end of rule 13 is not shown');
@@ -78,21 +83,25 @@ test('overlapping chunks are joined back into the original text', () => {
   assert.equal(ranges[1].start, 35);
 });
 
-test('a book source shows title, author, chapter, heading and only the cited lines', () => {
+test('a book source shows the cited page with the pages either side, opened at the highlight', () => {
   const html = bookViewHtml({
     book: { title: 'Legal Doctrines & Principles', author: 'Dr. K R Chandratre', edition: '2026', publisher: 'Corporate Law Adviser' },
     fileName: 'Legal Doctrines & Principles_PRINT.pdf',
-    excerpt: { label: '45', chapter: 'Doctrine of indoor management', heading: 'EXCEPTIONS', crops: [{ label: '45', width: 700, height: 120, png: 'AAAA' }] },
+    view: { label: '45', chapter: 'Doctrine of indoor management', heading: 'EXCEPTIONS', window: [
+      { page: 44, label: '44', cited: false, width: 900, height: 1200, png: 'PPPP' },
+      { page: 45, label: '45', cited: true, width: 900, height: 1200, first_hit: 0.4, png: 'AAAA' },
+      { page: 46, label: '46', cited: false, width: 900, height: 1200, png: 'NNNN' },
+    ] },
     query: 'the cited text', embed: true,
   });
   assert.match(html, /<h1>Legal Doctrines &amp; Principles<\/h1>/);
   assert.match(html, /Dr\. K R Chandratre/);
   assert.match(html, /Doctrine of indoor management/);
-  assert.match(html, /EXCEPTIONS/);
-  assert.match(html, /data:image\/png;base64,AAAA/);
-  assert.doesNotMatch(html, /Previous page|Next page/, 'no paging through the book');
-  // When the printed lines cannot be matched, the cited text is shown.
-  const fallback = bookViewHtml({ book: null, fileName: 'X_PRINT.pdf', excerpt: { crops: [] }, query: 'A company is a legal person.', embed: true });
+  assert.match(html, /data:image\/png;base64,PPPP[\s\S]*data:image\/png;base64,AAAA[\s\S]*data:image\/png;base64,NNNN/);
+  assert.match(html, /Cited page/);
+  assert.match(html, /data-hit="0\.4"/);
+  // When the page cannot be rendered, the cited text is shown.
+  const fallback = bookViewHtml({ book: null, fileName: 'X_PRINT.pdf', view: { window: [] }, query: 'A company is a legal person.', embed: true });
   assert.match(fallback, /<blockquote class="text">A company is a legal person\.<\/blockquote>/);
 });
 

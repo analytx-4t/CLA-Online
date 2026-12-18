@@ -17,7 +17,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="../CSS/chatbot_interface.css?v=20261217_v7">
+  <link rel="stylesheet" href="../CSS/chatbot_interface.css?v=20261218_v8">
 </head>
 
 <body>
@@ -104,15 +104,12 @@
         <div class="composer-wrap" id="composerWrap">
           <form class="composer" id="composer" autocomplete="off">
             <div id="attachmentPreview" class="attachment-preview" hidden></div>
-            <textarea id="composerInput" rows="1" placeholder="Ask a corporate law question…" aria-label="Your question"></textarea>
-            <div class="composer-bar">
-              <div class="composer-left">
-                <button id="uploadBtn" type="button" class="icon-btn subtle" aria-label="Attach a PDF or Word file" title="Attach a PDF or Word file" hidden>
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 11-8.6 8.6a5 5 0 0 1-7-7l8.5-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.3-2.4l7.9-7.9"/></svg>
-                </button>
-                <input type="file" id="fileUpload" hidden multiple accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
-                <span class="composer-hint" id="composerHint">Enter to send · Shift + Enter for a new line</span>
-              </div>
+            <div class="composer-row">
+              <button id="uploadBtn" type="button" class="icon-btn subtle" aria-label="Attach a PDF or Word file" title="Attach a PDF or Word file" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 11-8.6 8.6a5 5 0 0 1-7-7l8.5-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.3-2.4l7.9-7.9"/></svg>
+              </button>
+              <input type="file" id="fileUpload" hidden multiple accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+              <textarea id="composerInput" rows="1" placeholder="Ask a corporate law question…" aria-label="Your question"></textarea>
               <button id="sendBtn" type="submit" class="send-btn" aria-label="Send" title="Send" disabled>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
               </button>
@@ -163,9 +160,38 @@
     </div>
   </div>
 
+  <div class="dialog-overlay" id="feedbackDialog" hidden>
+    <form class="dialog feedback-dialog" id="feedbackForm" role="dialog" aria-modal="true" aria-labelledby="feedbackTitle" novalidate>
+      <h2 class="dialog-title" id="feedbackTitle">Feedback on this answer</h2>
+      <p class="dialog-text">Tell us what was right, wrong or missing. The CLA team reviews every response; your feedback does not change answers by itself.</p>
+      <div class="fb-rating" role="group" aria-label="Was this answer helpful?">
+        <button type="button" class="fb-rate" data-rating="up" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11v9H4v-9h3Zm0 0 4-7a2 2 0 0 1 3 2l-1 4h5.5a2 2 0 0 1 2 2.4l-1.3 6A2 2 0 0 1 17.2 20H7"/></svg>Helpful</button>
+        <button type="button" class="fb-rate" data-rating="down" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 13V4h3v9h-3Zm0 0-4 7a2 2 0 0 1-3-2l1-4H5.5a2 2 0 0 1-2-2.4l1.3-6A2 2 0 0 1 6.8 4H17"/></svg>Not helpful</button>
+      </div>
+      <fieldset class="fb-cats">
+        <legend>What was the problem? <span>(tick any)</span></legend>
+        <label><input type="checkbox" value="missing_source"> A book, case law, circular or other source is missing</label>
+        <label><input type="checkbox" value="wrong_source"> A cited source is wrong or does not support the point</label>
+        <label><input type="checkbox" value="outdated"> Outdated law or a missed amendment</label>
+        <label><input type="checkbox" value="incomplete"> Incomplete, or does not answer the question</label>
+        <label><input type="checkbox" value="incorrect"> The legal conclusion is wrong</label>
+        <label><input type="checkbox" value="follow_up"> Did not follow on from my earlier question</label>
+        <label><input type="checkbox" value="formatting"> Formatting or presentation</label>
+        <label><input type="checkbox" value="other"> Something else</label>
+      </fieldset>
+      <label class="fb-label" for="feedbackText">Your feedback</label>
+      <textarea id="feedbackText" rows="4" maxlength="4000" placeholder="For example: the answer should have cited the 2026 amendment, or Dr. Chandratre's book on share capital, or the Supreme Court's ruling in …"></textarea>
+      <div class="dialog-error" id="feedbackError" aria-live="polite"></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn secondary" id="feedbackCancel">Cancel</button>
+        <button type="submit" class="btn primary" id="feedbackSend">Send feedback</button>
+      </div>
+    </form>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="../javascript/chatbot_interface.js?v=20261217_v7"></script>
+  <script src="../javascript/chatbot_interface.js?v=20261218_v8"></script>
 </body>
 
 </html>

@@ -59,6 +59,7 @@
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     link: '<svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>',
     md: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15V9l2.5 3L12 9v6M17 9v6M15 13l2 2 2-2"/></svg>',
+    feedback: '<svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8M8 12h5"/></svg>',
   };
 
   const state = {
@@ -776,6 +777,7 @@
       suggestions: (Array.isArray(meta.suggestions) ? meta.suggestions : (Array.isArray(meta.follow_up_questions) ? meta.follow_up_questions : [])).map(toUserVoice).filter(Boolean),
       noAnswer: meta.no_answer || null,
       feedback: meta.feedback ? meta.feedback.rating : null,
+      feedbackSent: Boolean(meta.feedback && meta.feedback.detailed),
       error: Boolean(meta.error),
     };
   }
@@ -850,7 +852,8 @@
         ${m.id ? `<button type="button" class="tool-btn" data-act="export" aria-label="Export answer" title="Export to Word or PDF">${ICONS.download}</button>` : ''}
         <button type="button" class="tool-btn" data-act="regenerate" aria-label="Regenerate answer" title="Regenerate">${ICONS.retry}</button>
         ${m.id ? `<button type="button" class="tool-btn${m.feedback === 'up' ? ' on' : ''}" data-act="up" aria-label="Good answer" title="Good answer" aria-pressed="${m.feedback === 'up'}">${ICONS.up}</button>
-        <button type="button" class="tool-btn${m.feedback === 'down' ? ' on' : ''}" data-act="down" aria-label="Poor answer" title="Poor answer" aria-pressed="${m.feedback === 'down'}">${ICONS.down}</button>` : ''}
+        <button type="button" class="tool-btn${m.feedback === 'down' ? ' on' : ''}" data-act="down" aria-label="Poor answer" title="Poor answer" aria-pressed="${m.feedback === 'down'}">${ICONS.down}</button>
+        <button type="button" class="tool-btn${m.feedbackSent ? ' on' : ''}" data-act="feedback" aria-label="Give feedback on this answer" title="Give feedback">${ICONS.feedback}</button>` : ''}
         <span class="msg-time">${escapeHtml(formatTime(m.created_at))}</span>
       </div>
     </div>`;
@@ -896,7 +899,8 @@
     if (act === 'export') { event.stopPropagation(); exportMenu(m, target); return; }
     if (act === 'regenerate') { regenerate(index); return; }
     if (act === 'edit') { startEdit(index); return; }
-    if (act === 'up' || act === 'down') { rate(index, act, target); }
+    if (act === 'up' || act === 'down') { rate(index, act, target); return; }
+    if (act === 'feedback') { openFeedback(index, target); }
   });
 
   function flashCheck(button) {
@@ -972,30 +976,74 @@
     updateMessage(index);
     try {
       await api(`/api/chat/messages/${encodeURIComponent(m.id)}/feedback`, { method: 'POST', body: { rating: value } });
-      if (value === 'down') askForComment(index);
+      if (value === 'down') openFeedback(index, button, 'down');
       else if (value === 'up') toast('Thanks for the feedback');
     } catch (_) { toast('Could not save your feedback.'); }
     void button;
   }
 
-  function askForComment(index) {
-    const node = el.thread.querySelector(`.msg[data-index="${index}"] .msg-tools`);
-    if (!node || node.nextElementSibling?.classList.contains('feedback-box')) return;
-    node.insertAdjacentHTML('afterend', `<form class="feedback-box"><input type="text" maxlength="500" placeholder="What was wrong or missing? (optional)" aria-label="Feedback comment"><button type="submit" class="btn primary">Send</button></form>`);
-    const form = node.nextElementSibling;
-    const input = form.querySelector('input');
-    input.focus();
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const comment = input.value.trim();
-      form.remove();
-      if (!comment) return;
-      try {
-        await api(`/api/chat/messages/${encodeURIComponent(state.messages[index].id)}/feedback`, { method: 'POST', body: { rating: 'down', comment } });
-        toast('Thanks — your feedback was saved');
-      } catch (_) { toast('Could not save your feedback.'); }
+  // Detailed feedback on one answer: a rating, the kinds of problem and the reader's words. It is
+  // stored for the CLA team (admin Feedback Logs) with how the answer was made.
+  const fb = {
+    overlay: $('feedbackDialog'), form: $('feedbackForm'), text: $('feedbackText'), error: $('feedbackError'),
+    cancel: $('feedbackCancel'), send: $('feedbackSend'), index: -1, rating: null, trigger: null,
+  };
+  function setFeedbackRating(value) {
+    fb.rating = value;
+    fb.form.querySelectorAll('.fb-rate').forEach((b) => {
+      const on = b.dataset.rating === value;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', String(on));
     });
   }
+  function openFeedback(index, trigger, rating) {
+    const m = state.messages[index];
+    if (!m || !m.id) return;
+    fb.index = index;
+    fb.trigger = trigger || null;
+    fb.form.reset();
+    fb.error.textContent = '';
+    fb.send.disabled = false;
+    setFeedbackRating(rating || m.feedback || null);
+    fb.overlay.hidden = false;
+    fb.text.focus();
+  }
+  function closeFeedback() {
+    if (fb.overlay.hidden) return;
+    fb.overlay.hidden = true;
+    if (fb.trigger && document.body.contains(fb.trigger)) fb.trigger.focus();
+  }
+  fb.form.addEventListener('click', (event) => {
+    const b = event.target.closest('.fb-rate');
+    if (b) setFeedbackRating(fb.rating === b.dataset.rating ? null : b.dataset.rating);
+  });
+  fb.cancel.addEventListener('click', closeFeedback);
+  fb.overlay.addEventListener('click', (event) => { if (event.target === fb.overlay) closeFeedback(); });
+  fb.overlay.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); closeFeedback(); } });
+  fb.form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const m = state.messages[fb.index];
+    if (!m || !m.id) { closeFeedback(); return; }
+    const comment = fb.text.value.trim();
+    const categories = [...fb.form.querySelectorAll('.fb-cats input:checked')].map((c) => c.value);
+    if (!comment && !categories.length) {
+      fb.error.textContent = 'Please tick what was wrong or write a few words.';
+      fb.text.focus();
+      return;
+    }
+    fb.send.disabled = true;
+    try {
+      await api(`/api/chat/messages/${encodeURIComponent(m.id)}/feedback`, { method: 'POST', body: { rating: fb.rating, comment, categories } });
+      m.feedback = fb.rating;
+      m.feedbackSent = true;
+      closeFeedback();
+      updateMessage(fb.index);
+      toast('Thanks — your feedback was sent to the CLA team');
+    } catch (_) {
+      fb.error.textContent = 'Your feedback could not be sent. Please try again.';
+      fb.send.disabled = false;
+    }
+  });
 
   function startEdit(index) {
     if (state.busy) return;
@@ -1090,7 +1138,7 @@
   const STAGE_TEXT = {
     queued: 'Getting started',
     understanding: 'Understanding your question',
-    retrieving: 'Searching statutes, case law, circulars and books',
+    retrieving: 'Searching statutes, notifications, circulars, case law, commentaries, procedures, articles and books',
     reviewing: 'Researching the law',
     preparing: 'Checking citations',
     completed: 'Finishing up',

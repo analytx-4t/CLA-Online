@@ -31,7 +31,10 @@ const { rankByAuthority, selectContext, describeRequest, definedTermsAskedAbout,
 const { verifyAnswer } = require('./answerVerifier');
 const { runReasoningAgent, splitAtSources } = require('./reasoningAgent');
 const { condenseIfLong } = require('./answerCondenser');
-const { prepareCitation, renderCitationPage, renderCitationNotFound } = require('./citationPage');
+const { prepareCitation, renderCitationPage, renderCitationNotFound, withFullText } = require('./citationPage');
+// Tables whose complete text the source view reads from the CLA Online API when the index holds
+// less of a record (case laws indexed from the headnote only). Legislation is whole in the index.
+const FULL_TEXT_TABLES = new Set(['CaseLaws', 'Articles', 'Circular', 'Notifications', 'Query']);
 const { extractSupportSpans } = require('./highlightSpans');
 const { notesFromQuestion, notesFromPassages, provisionsIn } = require('./progressNotes');
 const { reviewAssumptions } = require('./assumptionReview');
@@ -942,6 +945,62 @@ function runPythonAction(payload, { timeoutMs = PYTHON_ACTION_TIMEOUT_MS } = {})
 }
 
 /**
+ * Amendments newer than the consolidated text of the instruments among `passages`.
+ *
+ * The Legislation table holds each instrument as consolidated text, amended up to the date its
+ * footnotes record (last_amended). An amendment notified later is in the database only as its
+ * own notification, and the search for the question does not always return it. For every
+ * instrument cited from the Legislation table, its amendment notifications dated after its text
+ * are read (search worker action "newer_amendments": the collection catalogue, then the
+ * notification's passages by id) and returned ranked like any other passage. The legislation
+ * passages' currency note says whether such an amendment exists, so the answer applies it
+ * instead of stating the older text as the law or saying later changes were "not verified".
+ *
+ * @param {Array}  passages          ranked passages (rankByAuthority output); legislation notes are updated in place
+ * @param {Object} authorityContext  { primaryAct, mode, question, seenInstruments?: Set }
+ * @returns {Promise<Array>} the amendment passages not already among `passages`
+ */
+async function addNewerAmendments(passages, authorityContext) {
+  const list = Array.isArray(passages) ? passages : [];
+  const seen = authorityContext.seenInstruments || (authorityContext.seenInstruments = new Map());
+  const instruments = [];
+  for (const p of list) {
+    if (tierKeyOfPassage(p) !== 'legislation' || !p.last_amended) continue;
+    const title = p.law_title || p.doc_title;
+    if (!title || seen.has(title) || instruments.some((i) => i.title === title)) continue;
+    instruments.push({ title, last_amended: p.last_amended });
+  }
+  let found = { amendments: {}, passages: [] };
+  if (instruments.length) {
+    try {
+      found = await runPythonAction({ action: 'newer_amendments', instruments }, { timeoutMs: 20000 }) || found;
+    } catch (error) {
+      console.warn('[Newer amendments] Lookup failed:', error.message);
+      return [];
+    }
+    for (const i of instruments) seen.set(i.title, (found.amendments || {})[i.title] || []);
+  }
+  for (const p of list) {
+    if (tierKeyOfPassage(p) !== 'legislation' || !p.last_amended) continue;
+    const later = seen.get(p.law_title || p.doc_title);
+    if (!later) continue;
+    p.currency_note = later.length
+      ? `Consolidated text, carrying amendments up to ${p.last_amended}. A later amendment is in the database: ${later.map((a) => `${a.title} (notified ${a.date_text || a.date})`).join('; ')}. Its passages are supplied; where it changes a provision, state the provision as amended by it and cite it.`
+      : `Consolidated text, carrying amendments up to ${p.last_amended}. No later amendment to it is recorded in the CLA Online database, so this text is the current law: do not say that later amendments were not verified.`;
+  }
+  const have = new Set(list.map((p) => p.embedding_id).filter(Boolean));
+  const fresh = (Array.isArray(found.passages) ? found.passages : []).filter((p) => p && !have.has(p.embedding_id));
+  if (!fresh.length) return [];
+  const ranked = rankByAuthority(fresh, authorityContext).filter((r) => !r.excluded_as_stale && !r.excluded_as_history);
+  console.log(`[Newer amendments] ${Object.entries(found.amendments || {}).filter(([, a]) => a.length).map(([t, a]) => `${t}: ${a.map((x) => x.title).join(', ')}`).join(' | ') || 'none'} (${ranked.length} passage(s))`);
+  return ranked;
+}
+
+function tierKeyOfPassage(p) {
+  return /legis/i.test(String(p && p.source_table || '')) && !(p && p.is_book) ? 'legislation' : 'other';
+}
+
+/**
  * The Reasoning Agent's searches (see reasoningAgent.js): one Python process per batch of tool
  * calls, one list of passages per search. The passages get the same authority and currency
  * labels as the first retrieval pass, and the same passages are left out: stale secondary
@@ -967,12 +1026,12 @@ async function runReasoningToolSearches(requests, authorityContext) {
   }));
   const searches = requests.filter((request) => !(request && request.tool === 'catalogue'));
   const batches = searches.length ? await runPythonAction({ action: 'tool_search', searches }) : [];
-  const lists = Array.isArray(batches) ? batches : [];
-  const usableBooks = await findUsableBooks(lists.flat());
+  const rawLists = Array.isArray(batches) ? batches : [];
+  const usableBooks = await findUsableBooks(rawLists.flat());
   let searchIndex = 0;
-  return requests.map((_, i) => {
+  const lists = requests.map((_, i) => {
     if (catalogueResults.has(i)) return catalogueResults.get(i);
-    const list = lists[searchIndex] || [];
+    const list = rawLists[searchIndex] || [];
     searchIndex += 1;
     return rankByAuthority(list, authorityContext).filter((r) => (
       !r.excluded_as_stale
@@ -981,6 +1040,12 @@ async function runReasoningToolSearches(requests, authorityContext) {
       && !(r.is_book && !usableBooks.has(String(r.file_name || '')))
     ));
   });
+  // An instrument the agent finds in the Legislation table brings its newer amendments along.
+  return Promise.all(lists.map(async (list) => {
+    if (list.listing !== undefined) return list;
+    const amendments = await addNewerAmendments(list, authorityContext);
+    return amendments.length ? [...list, ...amendments] : list;
+  }));
 }
 
 function runPythonCitation(sourceTable, recordId, parentId = null, fileName = null, focusIndices = []) {
@@ -1006,6 +1071,14 @@ const citationSourceCache = new Map();
  * The models that pick out the words of a source an answer relies on (highlightSpans.js):
  * a fast one first, another provider if it fails.
  */
+/** The models that analyse a reader's feedback against the answer's trace (feedbackLearning.js). */
+function feedbackModels() {
+  return [
+    (request) => getLLMProvider('deepseek', settings.DEEPSEEK_FLASH_MODEL || 'deepseek-v4-flash').generate(request),
+    (request) => getLLMProvider('openai', settings.OPENAI_MODEL || 'gpt-4.1-mini').generate(request),
+  ];
+}
+
 function highlightModels() {
   return [
     (request) => getLLMProvider('deepseek', settings.DEEPSEEK_FLASH_MODEL || 'deepseek-v4-flash').generate(request),
@@ -1116,7 +1189,7 @@ async function startServer() {
       }
 
       // Shared chat workspace, projects, exports, book pages and app settings.
-      if (await handleWorkspaceRoutes(req, res, path, { db, chatStore, runPythonAction, highlightModels })) {
+      if (await handleWorkspaceRoutes(req, res, path, { db, chatStore, runPythonAction, highlightModels, feedbackModels })) {
         return;
       }
 
@@ -1219,10 +1292,25 @@ async function startServer() {
           } else {
             // A book chunk is one source; its id is the record id itself.
             if (details.document && details.document.is_book && !citedIds.length && recordId) citedIds.push(recordId);
-            // Only the paragraphs holding the words the answer relies on are shown, with just
-            // those words highlighted (the same in the panel and in a tab of its own).
+            // The complete record: most case laws were indexed from their headnote only, so the
+            // full judgment is read from the CLA Online API (no index reads) and shown below it.
+            let pageCitedIds = citedIds;
+            if (details.document && !details.document.is_book && FULL_TEXT_TABLES.has(String(sourceTable))) {
+              try {
+                const fullText = await runPythonAction({
+                  action: 'record_full_text',
+                  source_table: sourceTable,
+                  parent_id: details.document.parent_id || recordId,
+                }, { timeoutMs: 20000 });
+                ({ details, citedIds: pageCitedIds } = withFullText(details, fullText, citedIds));
+              } catch (fullErr) {
+                console.warn('[Citation Endpoint] Full text not read:', fullErr.message);
+              }
+            }
+            // The whole record is shown, with the words the answer relies on highlighted and the
+            // page opened at them (the same in the panel and in a tab of its own).
             const pageOptions = {
-              theme, citedIds, highlightText: highlight, claim, embed,
+              theme, citedIds: pageCitedIds, highlightText: highlight, claim, embed,
               author: params.get('author') || '',
               title: params.get('title') || '',
             };
@@ -1468,7 +1556,12 @@ async function startServer() {
 
           const activeQuery = contextualResult.standaloneQuery || question.trim();
           const chatSessionHistory = contextualResult.history || [];
-          req.askMeta = { standaloneQuestion: activeQuery, instruments: [] };
+          req.askMeta = {
+            standaloneQuestion: activeQuery,
+            instruments: [],
+            isFollowUp: Boolean(contextualResult.isFollowUp),
+            followUpType: contextualResult.isFollowUp ? (contextualResult.followUpType || 'follow_up') : null,
+          };
 
           // Query expansion does not depend on the safety check, so both run at once; the
           // expansion result is only used once the question has been cleared.
@@ -1650,6 +1743,8 @@ async function startServer() {
           const progressTopic = () => provisionsIn(`${activeQuery} ${queryExpansionResult?.expandedQuery || ''}`)[0] || '';
           let retrievalStartedAt = null;
           let retrievalTimeMs = null;
+          // Instruments whose newer amendments were looked up for this question (addNewerAmendments).
+          const seenInstruments = new Map();
 
           try {
             // ----------------------------------------------------------
@@ -1774,6 +1869,16 @@ async function startServer() {
                 sessionId: req.requestContext.sessionId,
               },
             });
+            // Amendments notified after the consolidated text of a cited instrument.
+            if (Array.isArray(results) && results.length) {
+              const amendments = await addNewerAmendments(results, {
+                primaryAct: splitInstruments(queryExpansion.primaryAct)[0] || null,
+                mode: queryExpansion.currencyRequirement || '',
+                question: activeQuery,
+                seenInstruments,
+              });
+              if (amendments.length) results.push(...amendments);
+            }
             retrievalTimeMs = Date.now() - retrievalStartedAt;
 
             const legislationResults = results?.legislationResults || [];
@@ -1876,6 +1981,7 @@ async function startServer() {
                 primaryAct: splitInstruments(queryExpansionResult?.primaryAct)[0] || null,
                 mode: queryExpansionResult?.currencyRequirement || '',
                 question: activeQuery,
+                seenInstruments,
               };
               const catalogue = await cataloguePromise;
               if (catalogue) {

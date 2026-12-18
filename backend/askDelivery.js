@@ -207,6 +207,12 @@ function createAskDelivery({ db, chatStore, generateFlash }) {
                 cached: Boolean(body.cached),
                 request_id: requestId,
                 timing_ms: body.timing_ms,
+                // How the question was researched (for the feedback trace in the admin panel).
+                trace: {
+                  standalone_question: req.askMeta?.standaloneQuestion || null,
+                  is_follow_up: Boolean(req.askMeta?.isFollowUp),
+                  follow_up_type: req.askMeta?.followUpType || null,
+                },
               },
             });
             body.message_id = assistant && assistant.message_id;

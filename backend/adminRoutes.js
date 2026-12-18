@@ -188,11 +188,21 @@ async function handleAdminRoutes(req, res, db) {
 
       const formatted = items.map(item => ({
         id: item._id ? item._id.toString() : item.id,
+        origin: item.origin || 'manual',
         question: item.question || '',
         answer: item.answer || '',
         chunks: item.chunks || [],
         feedback: item.feedback || '',
-        sessionId: item.sessionId || null,
+        rating: item.rating || null,
+        categories: item.categories || [],
+        sessionId: item.sessionId || item.session_id || null,
+        messageId: item.message_id || null,
+        requestId: item.request_id || null,
+        trace: item.trace || null,
+        learning: item.learning || null,
+        learningStatus: item.learning_status || null,
+        learningError: item.learning_error || null,
+        analysedAt: item.analysed_at || null,
         created_at: item.created_at || item.timestamp || new Date().toISOString(),
         updated_at: item.updated_at || item.created_at || new Date().toISOString(),
       }));
@@ -201,6 +211,21 @@ async function handleAdminRoutes(req, res, db) {
     } catch (error) {
       console.error('[Feedback GET Error]', error);
       sendJson(res, 500, { success: false, error: 'Failed to retrieve feedback records.' });
+    }
+    return true;
+  }
+
+  // Runs the learning analysis of one feedback record again (feedbackLearning.js). The learning is
+  // shown here only; it never changes an answer.
+  const reanalyseMatch = path.match(/^\/api\/admin\/feedback\/([a-f0-9]{24})\/reanalyse$/i);
+  if (reanalyseMatch && req.method === 'POST') {
+    try {
+      const { reanalyse } = require('./feedbackLearning');
+      const ok = await reanalyse({ db, id: reanalyseMatch[1] });
+      sendJson(res, ok ? 200 : 404, ok ? { success: true } : { success: false, error: 'This record has no answer trace to analyse.' });
+    } catch (error) {
+      console.error('[Feedback reanalyse Error]', error);
+      sendJson(res, 500, { success: false, error: 'Failed to analyse the feedback.' });
     }
     return true;
   }
