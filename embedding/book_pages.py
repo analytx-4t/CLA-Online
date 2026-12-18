@@ -428,6 +428,24 @@ WINDOW_PAGES_BEFORE = 1
 WINDOW_PAGES_AFTER = 1
 
 
+_PRINTED_NO = re.compile(r"^\s*(\d{1,4}(?:\.\d{1,4})?|[ivxlc]{1,7})\s*$", re.IGNORECASE)
+
+
+def _printed_label(page, fallback):
+    """The page number printed in the page's footer (or header), else `fallback`."""
+    try:
+        height = page.rect.height
+        for x0, y0, x1, y1, text, *_ in sorted(page.get_text("blocks"), key=lambda b: -b[3]):
+            if y0 < height * 0.9 and y1 > height * 0.08:
+                continue
+            match = _PRINTED_NO.match(text or "")
+            if match:
+                return match.group(1)
+    except Exception:
+        pass
+    return fallback
+
+
 def render_window(file_name, page_hint, highlight="", zoom=1.6, marks=None, fallback_marks=None):
     """{page, label, pages, chapter, heading, precise, matched, window: [{page, label, cited,
     width, height, first_hit, png}]}: the cited page (located as render_excerpt does) and its
@@ -482,7 +500,7 @@ def render_window(file_name, page_hint, highlight="", zoom=1.6, marks=None, fall
         first_rects = marked.get(best) or best_rects
         result = {
             "page": best,
-            "label": page.get_label() or str(best),
+            "label": _printed_label(page, page.get_label() or str(best)),
             "pages": doc.page_count,
             "chapter": _running_head(lines, page.rect.height),
             "heading": _heading_above(lines, min(r.y0 for r in first_rects), _body_size(lines), page.rect.height) if first_rects else "",
@@ -501,7 +519,7 @@ def render_window(file_name, page_hint, highlight="", zoom=1.6, marks=None, fall
             pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), annots=True, alpha=False)
             result["window"].append({
                 "page": number,
-                "label": pg.get_label() or str(number),
+                "label": _printed_label(pg, pg.get_label() or str(number)),
                 "cited": number == best,
                 "width": pix.width,
                 "height": pix.height,

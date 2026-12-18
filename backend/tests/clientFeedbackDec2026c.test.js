@@ -109,7 +109,7 @@ test('suggested follow-ups are in the user\'s voice', () => {
 test('loading lines name what is being researched for this question', () => {
   const fromQuestion = notesFromQuestion('Does a private company need a special resolution for a rights issue under section 62?', { primaryAct: 'Companies Act, 2013', keywords: ['rights issue'] });
   assert.equal(fromQuestion[0], 'Looking at Section 62 of the Companies Act, 2013');
-  assert.ok(fromQuestion.includes('Searching the law on rights issue'));
+  assert.ok(fromQuestion.includes('Searching statutes, notifications, circulars, case law, commentaries, procedures, articles and books on rights issue'));
 
   const shown = new Set();
   const notes = notesFromPassages([

@@ -37,6 +37,7 @@ function formatDate(value) {
   if (!value) return null;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
+  if (date.getFullYear() <= 1900) return null; // the database's placeholder for an unknown date
   return date.toLocaleDateString('en-GB', { year: 'numeric', month: 'long', day: 'numeric' });
 }
 

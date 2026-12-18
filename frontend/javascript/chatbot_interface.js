@@ -800,12 +800,14 @@
       if (s.page_label || s.page_number) parts.push(`p. ${s.page_label || s.page_number}`);
     } else {
       if (s.type_label) parts.push(s.type_label);
-      if (s.doc_date) parts.push(formatDate(s.doc_date));
+      if (s.doc_date && formatDate(s.doc_date)) parts.push(formatDate(s.doc_date));
     }
     return parts.join(' · ');
   }
   function formatDate(value) {
     const d = new Date(value);
+    // 1 Jan 1900 is the database's placeholder for an unknown date.
+    if (!Number.isNaN(d.getTime()) && d.getFullYear() <= 1900) return '';
     return Number.isNaN(d.getTime()) ? String(value).slice(0, 10) : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
   }
 

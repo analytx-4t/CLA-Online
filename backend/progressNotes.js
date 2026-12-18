@@ -103,7 +103,9 @@ function notesFromQuestion(question, expansion = {}) {
   // A subject ("rights issue"), never an instrument's name or a provision.
   const topic = keywords.map(clean).find((k) => k.length >= 4 && k.length <= 48
     && !/\b(?:section|rule|regulation|act|rules|regulations|code|circular|notification|guidelines|order)\b|\b(?:19|20)\d{2}\b|[()]/i.test(k));
-  if (topic) notes.push(`Searching the law on ${topic.toLowerCase()}`);
+  // Name every kind of source searched, so the reader sees commentary, procedures and articles are covered.
+  const kinds = 'statutes, notifications, circulars, case law, commentaries, procedures, articles and books';
+  if (topic) notes.push(`Searching ${kinds} on ${topic.toLowerCase()}`);
   return notes;
 }
 
