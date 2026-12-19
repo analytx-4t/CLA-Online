@@ -342,3 +342,20 @@ test('sentences about what "the available material" contains are removed', () =>
   assert.ok(cleaned.includes('special resolution is required [2].'));
   assert.ok(cleaned.includes('principal business activities [2].'));
 });
+
+test('procedure notes, circulars and the like that scored as on point are named for citing; weak ones and the statute are not', () => {
+  const { buildOpeningMessage } = require('../reasoningAgent');
+  const scored = (p, relevance) => ({ ...p, relevance });
+  const placed = [
+    scored(ACT_68, 0.6),
+    scored(passage('CLASE_Procedure_Details|1224|0', 'CLASE_Procedure_Details', 'Increase of Borrowing Limits', 'Hold a Board meeting.'), 0.79),
+    scored(passage('Circular|7|0', 'Circular', 'Operational Guidance', 'Guidance.'), 0.7),
+    scored(passage('Articles|8|0', 'Articles', 'Unrelated article', 'Other.'), 0.3),
+  ].map((p, i) => ({ number: i + 1, passage: p, isNew: true }));
+  const text = buildOpeningMessage({ question: 'Q', expansion: {}, openingPlaced: placed });
+  const note = text.split('ALSO ON POINT')[1];
+  assert.match(note, /\[2\] Procedure note: Increase of Borrowing Limits/);
+  assert.match(note, /\[3\] Circular: Operational Guidance/);
+  assert.doesNotMatch(note, /Unrelated article|\[1\] /);
+  assert.doesNotMatch(buildOpeningMessage({ question: 'Q', expansion: {}, openingPlaced: placed.slice(0, 1) }), /ALSO ON POINT/);
+});

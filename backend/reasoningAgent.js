@@ -33,6 +33,7 @@ const fs = require('fs');
 const path = require('path');
 const { settings } = require('./config');
 const { formatContextPassage } = require('./citations');
+const { tierKeyOf } = require('./legalAuthority');
 
 const TOOL_DB = 'Pinecone_Vector_Store_DB';
 const TOOL_BOOKS = 'Pinecone_Vector_Store_DB1';
@@ -341,6 +342,26 @@ const FOLLOW_UP_GUIDANCE = {
   challenge: 'The user is questioning or asking you to clarify an earlier answer. Begin by responding to that directly in one or two sentences: confirm the earlier statement, correct it, or qualify it, and say which. Then give only the law that settles the point, with citations. Do not rewrite the whole earlier answer.',
 };
 
+const ON_POINT_KINDS = {
+  caselaw: 'Case law', circular: 'Circular', commentary: 'Commentary', procedure: 'Procedure note',
+  book: 'Book', article: 'Article', query: 'Expert query',
+};
+
+/**
+ * The passages beyond the statute that scored as on point. Left to itself the model cites the
+ * Act alone even when the database's own procedure note or a circular answers the question, so
+ * they are named after the passages, where the instruction is read last.
+ */
+function onPointSources(openingPlaced) {
+  const scoreOf = (p) => Number(p.relevance ?? p.backend_relevance_score) || 0;
+  const top = openingPlaced.reduce((max, { passage }) => Math.max(max, scoreOf(passage)), 0);
+  const lines = openingPlaced
+    .filter(({ passage }) => ON_POINT_KINDS[tierKeyOf(passage)] && scoreOf(passage) >= Math.max(0.4, top * 0.7))
+    .map(({ number, passage }) => `- [${number}] ${ON_POINT_KINDS[tierKeyOf(passage)]}: ${passage.doc_title || passage.law_title || 'Untitled'}`);
+  if (!lines.length) return '';
+  return `ALSO ON POINT, BESIDES THE STATUTE (see R2B):\n${lines.join('\n')}\nRead each of these before you write. Where one confirms, explains or applies a point in your answer, or sets out a practical step, say what it adds and cite it at that sentence beside the primary law, for example "... by special resolution [1][10]." Leave out any that does not bear on the question, and never cite one for something it does not say.`;
+}
+
 function buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing, followUpType = null }) {
   const parts = [`QUESTION:\n${question}`];
   if (standaloneQuestion && standaloneQuestion.trim() !== String(question || '').trim()) {
@@ -359,6 +380,8 @@ function buildOpeningMessage({ question, standaloneQuestion, expansion, openingP
   parts.push(openingPlaced.length
     ? `FIRST SEARCH PASS (both tools, ranked by authority and currency):\n\n${toolResultText(openingPlaced, { registerFull: false })}`
     : 'FIRST SEARCH PASS: no passages were found. Search with the tools before answering.');
+  const onPoint = catalogueListing ? '' : onPointSources(openingPlaced);
+  if (onPoint) parts.push(onPoint);
   if (attachmentContext) {
     parts.push(`ATTACHED DOCUMENT CONTEXT (the user's own material; see R6):\n${attachmentContext}`);
   }
