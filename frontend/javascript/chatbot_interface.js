@@ -1426,7 +1426,14 @@
       msgNode.querySelectorAll(`.cite[data-n="${number}"], .source-item[data-source="${number}"]`).forEach((b) => b.classList.add('active'));
     }
     el.panelNum.textContent = String(number);
-    el.panelType.textContent = source.is_book ? `Book${source.page_label || source.page_number ? ` · p. ${source.page_label || source.page_number}` : ''}` : [source.type_label || 'Source', source.last_amended_note].filter(Boolean).join(' · ');
+    const note = !source.is_book && source.last_amended_note;
+    el.panelType.textContent = source.is_book ? `Book${source.page_label || source.page_number ? ` · p. ${source.page_label || source.page_number}` : ''}` : (source.type_label || 'Source');
+    if (note) {
+      const span = document.createElement('span');
+      span.className = 'source-panel-note';
+      span.textContent = ` · ${note}`;
+      el.panelType.appendChild(span);
+    }
     el.panelTitle.textContent = source.title || 'Source';
     el.panelClaim.hidden = !claim;
     el.panelClaim.innerHTML = claim ? `<b>Cited for</b>${escapeHtml(claim)}` : '';

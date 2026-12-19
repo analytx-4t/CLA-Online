@@ -35,6 +35,7 @@ test('"amended till" wording from real answers is removed, with nothing else', (
     ['- *Companies Act, 2013*, consolidated text; records amendments through 22 January 2021 [1]', '- *Companies Act, 2013* [1]'],
     ['The limit is 25% [1]. The cited consolidated LODR text carries amendments through 20 January 2026; amendments after that date are not verified here.', 'The limit is 25% [1].'],
     ['The retrieved Act and Rules passages are dated through 2020–2025, and the operative text has not been verified beyond those dates.', ''],
+    ['- Adjudicating Authority Rules, 2016, Rules 4–8 and Schedule; text carries amendments through 24 September 2020 [Rules] [1]', '- Adjudicating Authority Rules, 2016, Rules 4–8 and Schedule [Rules] [1]'],
     ['Regulation 4, as amended up to 28 November 2024, sets the limit at 25% [1].', 'Regulation 4 sets the limit at 25% [1].'],
   ];
   for (const [given, expected] of cases) assert.equal(stripAmendedTill(given), expected);

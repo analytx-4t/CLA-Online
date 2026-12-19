@@ -592,7 +592,7 @@ const META_SENTENCE_PATTERNS = [
 const MONTH_NAME = '(?:January|February|March|April|May|June|July|August|September|October|November|December)';
 const ANY_DATE = `(?:\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_NAME},?\\s+\\d{4}|${MONTH_NAME}\\s+(?:\\d{1,2},?\\s+)?\\d{4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}[-./]\\d{1,2}[-./]\\d{4}|\\d{4})`;
 const AMENDED_TILL = `(?:amended|current|updated|consolidated|amendments?(?:\\s+recorded)?)\\s+(?:up\\s*to|till|until|through)\\s+(?:and\\s+including\\s+)?${ANY_DATE}`;
-const AMENDED_TILL_LEAD = '(?:(?:the\\s+)?(?:(?:current|consolidated|cited|operative)\\s+)*(?:text|version)\\s+(?:is\\s+)?(?:(?:identified|recorded)\\s+)?(?:as\\s+)?|(?:consolidated\\s+text;\\s*)?(?:records?|carries|carrying|with)\\s+|as\\s+)?';
+const AMENDED_TILL_LEAD = '(?:(?:the\\s+)?(?:(?:current|consolidated|cited|operative)\\s+)*(?:text|version)\\s+(?:is\\s+)?(?:(?:identified|recorded)\\s+)?(?:as\\s+)?(?:(?:carries|carrying|records?|with)\\s+)?|(?:consolidated\\s+text;\\s*)?(?:records?|carries|carrying|with)\\s+|as\\s+)?';
 const AMENDED_TILL_PAREN_RE = new RegExp(`\\s*\\(${AMENDED_TILL_LEAD}${AMENDED_TILL}\\)`, 'gi');
 const AMENDED_TILL_CLAUSE_RE = new RegExp(`\\s*[,;–—]\\s*${AMENDED_TILL_LEAD}${AMENDED_TILL}(\\s*,(?=\\s+[a-z]))?(?![-\\w])`, 'gi');
 // A sentence about nothing but the state of the text.

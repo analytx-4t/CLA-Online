@@ -360,6 +360,7 @@ html[data-theme="dark"] .navbar-logo, html[data-theme="dark"] .welcome-logo { fi
 .source-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 12px 12px 10px 16px; border-bottom: 1px solid var(--border); }
 .source-panel-meta { display: flex; gap: 10px; min-width: 0; }
 .source-panel-num { flex: 0 0 auto; font-size: 13px; font-weight: 700; color: var(--cite-text); background: var(--cite-bg); border-radius: 7px; padding: 3px 7px; margin-top: 2px; }
+.source-panel-note { text-transform: none; letter-spacing: 0; }
 .source-panel-type { font-size: 12.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
 .source-panel-title { font-size: 1.02rem; font-weight: 700; line-height: 1.3; overflow-wrap: anywhere; }
 .source-panel-actions { display: flex; gap: 2px; flex: 0 0 auto; }
