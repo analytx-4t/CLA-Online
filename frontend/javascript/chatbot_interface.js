@@ -926,6 +926,12 @@
 
   // The sentence a citation marker closes, shown above the source and used to find the
   // matching passage.
+  // The end of a long sentence, starting at a whole word.
+  function tailWords(text, max) {
+    if (text.length <= max) return text;
+    return `…${text.slice(-max).replace(/^\S*\s+/, '')}`;
+  }
+
   function claimFor(button) {
     const block = button.closest('p, li, blockquote, td');
     if (!block) return '';
@@ -938,12 +944,12 @@
       fragment.querySelectorAll('.cite').forEach((cite) => cite.remove());
       const text = fragment.textContent.replace(/\s+/g, ' ').replace(/\s+([.,;:])/g, '$1').trim();
       const sentences = text.split(/(?<=[.?!])\s+(?=[A-Z(“"])/).map((x) => x.trim()).filter(Boolean);
-      let claim = (sentences[sentences.length - 1] || text).slice(-320).trim();
+      let claim = tailWords(sentences[sentences.length - 1] || text, 320).trim();
       // "It does not require ..." leans on the sentence before it: send both, so the source page
       // can find the words the point rests on.
       const previous = sentences[sentences.length - 2];
       if (previous && (claim.length < 70 || /^(?:it|its|this|that|these|those|such|they|their|the (?:provision|rule|section|same))\b/i.test(claim))) {
-        claim = `${previous.slice(-240)} ${claim}`;
+        claim = `${tailWords(previous, 240)} ${claim}`;
       }
       return claim;
     } catch (_) {

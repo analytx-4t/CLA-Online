@@ -197,3 +197,12 @@ test('citation numbers in the Word and PDF exports link to their entry in the So
   assert.match(xml, /<w:hyperlink w:anchor="src_1"/);
   assert.match(xml, /<w:bookmarkStart w:id="1" w:name="src_1"\/>/);
 });
+
+test('a "Numbered as sub-section" note is a footnote, and its number in the text links to it', () => {
+  const details = { document: { title: 'Negotiable Instruments Act 1881', source_table: 'Legislation', instrument_type: 'Act' }, chunks: [
+    same({ id: 'L|9|0', text: '142. Cognizance of offences\n5[(1)] Notwithstanding anything contained in the Code, no court shall take cognizance of any offence except upon a complaint in writing.\n5. Numbered as sub-section (1) by the Negotiable Instruments (Amendment) Act, 2015 vide Act 26 of 2015 w.e.f 15-06-2015.' }),
+  ] };
+  const html = renderCitationPage(details, { citedIds: ['L|9|0'], claim: 'A court takes cognizance only upon a complaint in writing.' });
+  assert.match(html, /href="#fn-5"/);
+  assert.match(html, /id="fn-5"/);
+});

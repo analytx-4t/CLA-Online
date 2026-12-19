@@ -147,7 +147,7 @@ function headingTitle(text) {
 }
 // Amendment footnotes ("6. Enforced w.e.f. 01.04.2014 vide Notification …") look like section
 // headings but are not.
-const AMENDMENT_NOTE = /^\d{1,3}[A-Z]{0,4}\.\s+(?:Enforced|Substituted|Inserted|Omitted|Added|Renumbered|Re-?numbered|Amended|Deleted|Subs\.|Ins\.|Words?\b|The words\b|Proviso\b|Clause\b|Sub-section\b)|\bw\.e\.f\.|\bvide\s+(?:Notification|Act|the)\b/i;
+const AMENDMENT_NOTE = /^\d{1,3}[A-Z]{0,4}\.\s+(?:Enforced|Substituted|Inserted|Omitted|Added|Renumbered|Re-?numbered|Numbered|Amended|Deleted|Subs\.|Ins\.|Words?\b|The words\b|Proviso\b|Clause\b|Sub-section\b)|\bw\.e\.f\.|\bvide\s+(?:Notification|Act|the)\b/i;
 
 function splitPoints(text, kind) {
   const cuts = new Set([0]);
@@ -622,7 +622,7 @@ function markFootnotes(paras, kind) {
     if (p.kind !== 'para' && p.kind !== 'section') continue;
     const m = p.text.match(/^(\d{1,3})\.\s+\S/);
     if (!m || seen.has(m[1]) || !AMENDMENT_NOTE.test(p.text)) continue;
-    if (!/^\d{1,3}\.\s+(?:Enforced|Substituted|Inserted|Omitted|Added|Renumbered|Re-?numbered|Amended|Deleted|Subs\.|Ins\.|Words?\b|The words\b|Proviso\b|Clause\b|Sub-section\b|Prior to|Vide|In\b|By\b|Notified|Notification|Corrected|Brought|Came|Ins|Sub)/i.test(p.text)) continue;
+    if (!/^\d{1,3}\.\s+(?:Enforced|Substituted|Inserted|Omitted|Added|Renumbered|Re-?numbered|Numbered|Amended|Deleted|Subs\.|Ins\.|Words?\b|The words\b|Proviso\b|Clause\b|Sub-section\b|Prior to|Vide|In\b|By\b|Notified|Notification|Corrected|Brought|Came|Ins|Sub)/i.test(p.text)) continue;
     seen.add(m[1]);
     p.kind = 'para';
     p.footnote = m[1];
