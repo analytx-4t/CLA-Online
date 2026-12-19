@@ -181,7 +181,7 @@ function answerToPrintHtml({ question, answer: savedAnswer, sources: savedSource
   for (const block of answerBlocks(answer)) {
     if (block.kind === 'li' || block.kind === 'oli') {
       const tag = block.kind === 'li' ? 'ul' : 'ol';
-      if (list !== tag) { closeList(); body.push(`<${tag}>`); list = tag; }
+      if (list !== tag) { closeList(); body.push(tag === 'ol' && Number(block.n) > 1 ? `<ol start="${Number(block.n)}">` : `<${tag}>`); list = tag; }
       body.push(`<li>${inlineHtml(block.text)}</li>`);
       continue;
     }

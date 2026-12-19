@@ -177,3 +177,23 @@ test('whole-chat download is plain readable text with numbered questions and sou
   assert.match(text, /\[1\] Companies Act 2013, Section 149/);
   assert.doesNotMatch(text, /\*\*|^#/m);
 });
+
+test('numbered points separated by blank lines keep their numbers in the chat and the PDF export', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../../frontend/javascript/chatbot_interface.js'), 'utf8');
+  const fn = src.slice(src.indexOf('function renderMarkdown('), src.indexOf('// While an answer is being written'));
+  const render = new Function('inline', 'DISCLAIMER_RE', `${fn}; return renderMarkdown;`)((t) => t, /^$/);
+  assert.equal(render('1. One\n\n2. Two\n\n3. Three\n\nEnd'), '<ol><li>One</li><li>Two</li><li>Three</li></ol>\n<p>End</p>');
+  assert.match(render('1. One\n  - a\n\n2. Two'), /<ol><li>One<\/li><\/ol>\n<ul><li>a<\/li><\/ul>\n<ol start="2"><li>Two/);
+  assert.equal(render('Para one\n\nPara two'), '<p>Para one</p>\n<p>Para two</p>');
+});
+
+test('citation numbers in the Word and PDF exports link to their entry in the Sources list', async () => {
+  const { answerToPrintHtml, answerToDocx } = require('../answerExport');
+  const input = { question: 'Q', answer: 'A director needs a DIN [1].', sources: [{ number: 1, title: 'Companies Act 2013, Section 152' }] };
+  const html = answerToPrintHtml({ ...input, autoPrint: false });
+  assert.match(html, /<a href="#src-1">\[1\]<\/a>/);
+  assert.match(html, /<li id="src-1">/);
+  const xml = await (await require('jszip').loadAsync(await answerToDocx(input))).file('word/document.xml').async('string');
+  assert.match(xml, /<w:hyperlink w:anchor="src_1"/);
+  assert.match(xml, /<w:bookmarkStart w:id="1" w:name="src_1"\/>/);
+});

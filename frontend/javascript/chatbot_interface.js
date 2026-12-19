@@ -219,7 +219,7 @@
     };
     const flushList = () => {
       if (!list) return;
-      out.push(`<${list.type}>${list.items.map((item) => `<li>${inline(item)}</li>`).join('')}</${list.type}>`);
+      out.push(`<${list.type}${list.start > 1 ? ` start="${list.start}"` : ''}>${list.items.map((item) => `<li>${inline(item)}</li>`).join('')}</${list.type}>`);
       list = null;
     };
     const flushQuote = () => {
@@ -232,7 +232,8 @@
     for (let i = 0; i < lines.length; i += 1) {
       const raw = lines[i];
       const line = raw.trim();
-      if (!line) { flushAll(); continue; }
+      // A blank line between two points does not end the list, so its numbering runs on.
+      if (!line) { flushPara(); flushQuote(); continue; }
       let m;
       if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*$/))) {
         flushAll();
@@ -257,10 +258,10 @@
         list.items.push(m[1]);
         continue;
       }
-      if ((m = line.match(/^\d{1,3}[.)]\s+(.*)$/))) {
+      if ((m = line.match(/^(\d{1,3})[.)]\s+(.*)$/))) {
         flushPara(); flushQuote();
-        if (!list || list.type !== 'ol') { flushList(); list = { type: 'ol', items: [] }; }
-        list.items.push(m[1]);
+        if (!list || list.type !== 'ol') { flushList(); list = { type: 'ol', items: [], start: Number(m[1]) }; }
+        list.items.push(m[2]);
         continue;
       }
       if ((m = line.match(/^>\s?(.*)$/))) { flushPara(); flushList(); quote.push(m[1]); continue; }
