@@ -17,6 +17,7 @@ Used through the search worker action "newer_amendments".
 
 import re
 import sys
+from datetime import date, datetime
 
 import catalogue
 from search_documents import (_PROBE_VECTOR, as_search_result, describe_db_chunk, forget_index_hosts,
@@ -25,7 +26,8 @@ from search_documents import (_PROBE_VECTOR, as_search_result, describe_db_chunk
 ORDINALS = ("first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth "
             "fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth").split()
 MAX_AMENDMENTS_PER_INSTRUMENT = 3
-MAX_INSTRUMENTS = 4
+MAX_INSTRUMENTS = 4  # instruments whose amendment passages are read; dates are looked up for all
+UNDATED_LOOKBACK_YEARS = 2
 CHUNKS_PER_AMENDMENT = 8
 YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
 
@@ -44,43 +46,57 @@ def base_title(title):
     return " ".join(words)
 
 
+def notified_on(rec):
+    """The date printed on a notification ("1st July 2026"), else the date it was published."""
+    match = re.match(r"\s*(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})", str(rec.get("date_text") or ""))
+    if match:
+        try:
+            return datetime.strptime(" ".join(match.groups()), "%d %B %Y").date().isoformat()
+        except ValueError:
+            pass
+    return str(rec.get("date") or "")[:10]
+
+
 def is_amendment_title(title):
     return bool(re.search(r"\bamendment\b", str(title or ""), re.I))
 
 
-def find_newer(instruments, records=None):
+def find_newer(instruments, records=None, today=None):
     """[{title, last_amended}] -> {title: [catalogue record, ...]} of the amendment notifications
-    of each instrument dated after `last_amended`, newest first."""
+    of each instrument notified after `last_amended`, newest first. An instrument whose text
+    records no amendment date is checked for the last two years."""
     records = records if records is not None else (catalogue.load().get("records") or [])
-    wanted = {}
+    today = today or date.today()
+    recent = f"{today.year - UNDATED_LOOKBACK_YEARS}{today.isoformat()[4:]}"
+    found, wanted = {}, {}
     for item in instruments or []:
         title = (item or {}).get("title")
-        last = str((item or {}).get("last_amended") or "")[:10]
-        if not title or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", last):
-            continue
         key = base_title(title)
+        if not title or not key or title in found:
+            continue
+        last = str((item or {}).get("last_amended") or "")[:10]
         years = YEAR_RE.findall(str(title))
-        if key and key not in wanted:
-            wanted[key] = {"title": title, "last": last, "year": int(years[-1]) if years else None}
-        if len(wanted) >= MAX_INSTRUMENTS:
-            break
-    found = {spec["title"]: [] for spec in wanted.values()}
+        found[title] = []
+        wanted.setdefault(key, []).append({
+            "title": title, "last": last if re.fullmatch(r"\d{4}-\d{2}-\d{2}", last) else recent,
+            "year": int(years[-1]) if years else None})
     if not wanted:
         return found
     for rec in records:
         if rec.get("t") != "Notifications" or not is_amendment_title(rec.get("title")):
             continue
-        spec = wanted.get(base_title(rec.get("title")))
-        date = str(rec.get("date") or "")[:10]
-        if not spec or not date or date <= spec["last"]:
+        specs = wanted.get(base_title(rec.get("title")))
+        issued = notified_on(rec)
+        if not specs or not issued:
             continue
         rec_years = YEAR_RE.findall(str(rec.get("title")))
-        # An amendment of 2013 amends the 1998 Regulations, not the 2018 ones that replaced them.
-        if spec["year"] and rec_years and int(rec_years[-1]) < spec["year"]:
-            continue
-        found[spec["title"]].append(rec)
+        for spec in specs:
+            # An amendment of 2013 amends the 1998 Regulations, not the 2018 ones that replaced them.
+            if issued <= spec["last"] or (spec["year"] and rec_years and int(rec_years[-1]) < spec["year"]):
+                continue
+            found[spec["title"]].append(rec)
     for title in found:
-        found[title] = sorted(found[title], key=lambda r: str(r.get("date") or ""), reverse=True)[:MAX_AMENDMENTS_PER_INSTRUMENT]
+        found[title] = sorted(found[title], key=notified_on, reverse=True)[:MAX_AMENDMENTS_PER_INSTRUMENT]
     return found
 
 
@@ -91,7 +107,7 @@ def newer_amendment_passages(instruments):
                         "number": r.get("number"), "parent_id": r.get("id")} for r in recs]
                for title, recs in found.items()}
     by_parent = {}
-    for title, recs in found.items():
+    for title, recs in [(t, r) for t, r in found.items() if r][:MAX_INSTRUMENTS]:
         for rec in recs:
             try:
                 by_parent[int(rec["id"])] = (title, rec)

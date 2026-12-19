@@ -26,6 +26,7 @@ const path = require('path');
 const { answerToDocx, answerToPrintHtml, exportFileName, chatToPlainText } = require('./answerExport');
 const { extractSupportSpans, rangesToPhrases, lexicalSpans, claimsFrom } = require('./highlightSpans');
 const { recordAnswerFeedback } = require('./feedbackLearning');
+const { stripAmendedTill } = require('./citations');
 
 const ATTACHMENTS_ENABLED = String(process.env.ATTACHMENTS_ENABLED || 'false').toLowerCase() === 'true';
 // How far a reader may page away from the cited page in the book viewer.
@@ -61,6 +62,11 @@ const EXAMPLE_QUESTIONS = [
   "Who is an 'insider' under the SEBI (Prohibition of Insider Trading) Regulations, 2015?",
   'Can a foreign national be a director of an Indian private company?',
 ];
+
+// Answers saved earlier can say up to when a text is amended (see stripAmendedTill).
+function asShown(message) {
+  return message && message.role === 'assistant' ? { ...message, content: stripAmendedTill(message.content) } : message;
+}
 
 function sendJson(res, status, body) {
   res.writeHead(status, {
@@ -264,7 +270,7 @@ async function handleWorkspaceRoutes(req, res, pathname, { db = null, chatStore,
     if (m && method === 'GET') {
       const session = await chatStore.getSession(decodeURIComponent(m[1]));
       if (!session) { sendJson(res, 404, { error: 'Chat not found.' }); return true; }
-      sendJson(res, 200, { session: chatStore.sessionView(session), session_id: session.session_id, messages: await chatStore.getMessages(session.session_id) });
+      sendJson(res, 200, { session: chatStore.sessionView(session), session_id: session.session_id, messages: (await chatStore.getMessages(session.session_id)).map(asShown) });
       return true;
     }
 

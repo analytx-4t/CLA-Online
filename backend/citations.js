@@ -10,6 +10,8 @@
  * Everything here is pure (no network, no database) so it can be unit-tested.
  */
 
+const { lastAmendedNote } = require('./amendmentNote');
+
 // What the model writes when nothing on point was found. The reader never sees this sentence
 // as it is: noAnswer.js turns it into a reply that says what was searched and how to rephrase.
 const NO_ANSWER_TEXT = "I couldn't find authority on this in the CLA database.";
@@ -583,6 +585,44 @@ const META_SENTENCE_PATTERNS = [
   /\b(?:cannot|can\s+not|could\s+not)\s+be\s+answered\s+from\b/i,
   /\bthe\s+available\s+(?:\w+\s+)?(?:material|materials|text|texts|passages?|sources?|extracts?|excerpts?)\b/i,
 ];
+
+// "Text amended through 28 November 2024; amendments after that date have not been verified":
+// the reader takes it to mean that later amendments exist. The chat shows the date of the last
+// amendment with the source (amendmentNote.js), so these are removed wherever the model writes them.
+const MONTH_NAME = '(?:January|February|March|April|May|June|July|August|September|October|November|December)';
+const ANY_DATE = `(?:\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_NAME},?\\s+\\d{4}|${MONTH_NAME}\\s+(?:\\d{1,2},?\\s+)?\\d{4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}[-./]\\d{1,2}[-./]\\d{4}|\\d{4})`;
+const AMENDED_TILL = `(?:amended|current|updated|consolidated|amendments?(?:\\s+recorded)?)\\s+(?:up\\s*to|till|until|through)\\s+(?:and\\s+including\\s+)?${ANY_DATE}`;
+const AMENDED_TILL_LEAD = '(?:(?:the\\s+)?(?:(?:current|consolidated|cited|operative)\\s+)*(?:text|version)\\s+(?:is\\s+)?(?:(?:identified|recorded)\\s+)?(?:as\\s+)?|(?:consolidated\\s+text;\\s*)?(?:records?|carries|carrying|with)\\s+|as\\s+)?';
+const AMENDED_TILL_PAREN_RE = new RegExp(`\\s*\\(${AMENDED_TILL_LEAD}${AMENDED_TILL}\\)`, 'gi');
+const AMENDED_TILL_CLAUSE_RE = new RegExp(`\\s*[,;–—]\\s*${AMENDED_TILL_LEAD}${AMENDED_TILL}(\\s*,(?=\\s+[a-z]))?(?![-\\w])`, 'gi');
+// A sentence about nothing but the state of the text.
+const AMENDED_TILL_SENTENCE_RE = new RegExp(`\\b(?:texts?|versions?|regulations?|rules?|act|code|law|passages?)\\b[^.;,]{0,40}?\\b(?:is|are|carry|carries|records?)\\b[^.;,]{0,40}?${AMENDED_TILL}(?:\\W|\\[\\d+\\])*(?:$|(?:and\\s+|but\\s+)?(?:later|subsequent|further|any|amendments?|changes?)\\b[^.]*$)`, 'i');
+const UNVERIFIED_AMENDMENT_RES = [
+  /\b(?:(?:later|subsequent|further)\s+(?:amendments?|changes)|(?:amendments?|changes)\s+(?:made\s+|notified\s+)?(?:after|since|beyond))\b[^.]*\bnot\s+(?:been\s+)?(?:\w+\s+)?(?:verified|checked|confirmed|reviewed)\b/i,
+  /\bnot\s+(?:been\s+)?(?:verified|checked|confirmed)\s+(?:beyond|after|since)\b/i,
+  /\b(?:check|verify|confirm)\b[^.?]*\b(?:later|subsequent|further)\s+amendments?\b[^?]*$/i,
+];
+
+function stripAmendedTill(answer) {
+  const original = String(answer || '');
+  if (!/amend|verified/i.test(original)) return original;
+  const kept = [];
+  for (const line of original.split('\n')) {
+    if (!/amend|verified|current\s+through/i.test(line) || /^\s*(?:#{1,6}\s|\|)/.test(line)) { kept.push(line); continue; }
+    const prefix = (line.match(/^\s*(?:[-*•]\s+|\d+[.)]\s+|>\s*)?/) || [''])[0];
+    const body = splitSentences(line.slice(prefix.length))
+      .filter((sentence) => {
+        const plain = sentence.trim().replace(/[.!]+(?=(?:["”)\s]|\[\d+\])*$)/, '');
+        return !AMENDED_TILL_SENTENCE_RE.test(plain) && !UNVERIFIED_AMENDMENT_RES.some((re) => re.test(plain));
+      })
+      .join('')
+      .replace(AMENDED_TILL_PAREN_RE, '')
+      .replace(AMENDED_TILL_CLAUSE_RE, '');
+    if (body.trim()) kept.push(prefix + body.trim());
+  }
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
 const DANGLING_FOLLOW_UP = /^(?:that|this|such)\s+(?:material|note|source|content)\b/i;
 
 const SENTENCE_BOUNDARY_RE = new RegExp(`${NOT_AFTER_ABBREVIATION}[.?!]["”)]*(?:\\s*\\[[^\\]]{1,40}\\])*(?=\\s+[A-Z(“"*=[]|\\s*$)`, 'g');
@@ -727,6 +767,7 @@ function buildSource(group, number) {
     currency_note: lead.currency_note || null,
     instrument_year: lead.instrument_year || null,
     last_amended: lead.last_amended || null,
+    last_amended_note: isBook ? null : lastAmendedNote(group.chunks),
     author: lead.author || null,
     score: Number(group.relevance.toFixed(4)),
   };
@@ -748,7 +789,7 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
     return { answer: answer.trim() || NO_ANSWER_TEXT, sources: [], stats: { cited: 0, noAnswer: true } };
   }
 
-  answer = stripMetaCommentary(answer);
+  answer = stripAmendedTill(stripMetaCommentary(answer));
   answer = pruneAssumptions(answer);
   if (isHollowAnswer(answer)) {
     return { answer: NO_ANSWER_TEXT, sources: [], stats: { cited: 0, noAnswer: true, hollow: true } };
@@ -937,6 +978,7 @@ module.exports = {
   NO_ANSWER_TEXT,
   DISCLAIMER_TEXT,
   withCurrentDisclaimer,
+  stripAmendedTill,
   renumberByAppearance,
   pruneAssumptions,
   dropOffProvision,

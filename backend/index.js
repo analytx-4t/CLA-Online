@@ -964,11 +964,13 @@ async function addNewerAmendments(passages, authorityContext) {
   const list = Array.isArray(passages) ? passages : [];
   const seen = authorityContext.seenInstruments || (authorityContext.seenInstruments = new Map());
   const instruments = [];
+  // A replaced instrument keeps the note that says so; recent amendments are its successor's.
+  const replaced = (p) => p.currency_status === 'superseded' || p.currency_status === 'predates_current_law';
   for (const p of list) {
-    if (tierKeyOfPassage(p) !== 'legislation' || !p.last_amended) continue;
+    if (tierKeyOfPassage(p) !== 'legislation' || replaced(p)) continue;
     const title = p.law_title || p.doc_title;
     if (!title || seen.has(title) || instruments.some((i) => i.title === title)) continue;
-    instruments.push({ title, last_amended: p.last_amended });
+    instruments.push({ title, last_amended: p.last_amended || null });
   }
   let found = { amendments: {}, passages: [] };
   if (instruments.length) {
@@ -981,12 +983,14 @@ async function addNewerAmendments(passages, authorityContext) {
     for (const i of instruments) seen.set(i.title, (found.amendments || {})[i.title] || []);
   }
   for (const p of list) {
-    if (tierKeyOfPassage(p) !== 'legislation' || !p.last_amended) continue;
+    if (tierKeyOfPassage(p) !== 'legislation' || replaced(p)) continue;
     const later = seen.get(p.law_title || p.doc_title);
     if (!later) continue;
+    p.latest_amendments = later; // for the "last amended" note (amendmentNote.js)
+    const dated = p.last_amended ? ` (Date of the latest amendment in this text, only for a question that asks for it: ${p.last_amended}.)` : '';
     p.currency_note = later.length
-      ? `Consolidated text, carrying amendments up to ${p.last_amended}. A later amendment is in the database: ${later.map((a) => `${a.title} (notified ${a.date_text || a.date})`).join('; ')}. Its passages are supplied; where it changes a provision, state the provision as amended by it and cite it.`
-      : `Consolidated text, carrying amendments up to ${p.last_amended}. No later amendment to it is recorded in the CLA Online database, so this text is the current law: do not say that later amendments were not verified.`;
+      ? `Consolidated text. A later amendment has been notified: ${later.map((a) => `${a.title} (notified ${a.date_text || a.date})`).join('; ')}. Its passages are supplied; where it changes a provision, state the provision as amended by it and cite it.${dated}`
+      : `Consolidated text, current law: it carries every amendment recorded.${dated}`;
   }
   const have = new Set(list.map((p) => p.embedding_id).filter(Boolean));
   const fresh = (Array.isArray(found.passages) ? found.passages : []).filter((p) => p && !have.has(p.embedding_id));

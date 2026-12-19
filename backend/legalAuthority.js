@@ -351,7 +351,7 @@ function currencyOf(chunk, ctx = {}) {
       }
       return {
         status: CURRENCY.CURRENT,
-        note: `Amendment of ${issued}, newer than the current text of ${amended.title} (amended up to ${consolidatedTo}). Where it changes a provision, its wording is the law now and the older text is not.`,
+        note: `Amendment of ${issued}, newer than the consolidated text of ${amended.title}. Where it changes a provision, its wording is the law now and the older text is not.`,
         newerThanText: true,
       };
     }
@@ -458,7 +458,7 @@ function rankByAuthority(chunks, ctx = {}) {
         : `Dated ${year}. The law may have changed since; do not rely on it for the current position.`;
     }
     if (!currencyNote && tierKey === 'legislation' && chunk.last_amended) {
-      currencyNote = `Current instrument. This text carries amendments up to ${chunk.last_amended} (the latest recorded in it).`;
+      currencyNote = 'Current instrument, in its consolidated text.';
     }
     if (!currencyNote && chunk.is_amendment && year) {
       currencyNote = `Recent amendment (${year})${chunk.governing_instrument ? ` to ${chunk.governing_instrument}` : ''}. It changes only the provisions it names: where it alters a provision the question turns on, it is the current position; otherwise the instrument itself governs.`;

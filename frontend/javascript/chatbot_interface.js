@@ -802,6 +802,7 @@
     } else {
       if (s.type_label) parts.push(s.type_label);
       if (s.doc_date && formatDate(s.doc_date)) parts.push(formatDate(s.doc_date));
+      if (s.last_amended_note) parts.push(s.last_amended_note);
     }
     return parts.join(' · ');
   }
@@ -1425,7 +1426,7 @@
       msgNode.querySelectorAll(`.cite[data-n="${number}"], .source-item[data-source="${number}"]`).forEach((b) => b.classList.add('active'));
     }
     el.panelNum.textContent = String(number);
-    el.panelType.textContent = source.is_book ? `Book${source.page_label || source.page_number ? ` · p. ${source.page_label || source.page_number}` : ''}` : (source.type_label || 'Source');
+    el.panelType.textContent = source.is_book ? `Book${source.page_label || source.page_number ? ` · p. ${source.page_label || source.page_number}` : ''}` : [source.type_label || 'Source', source.last_amended_note].filter(Boolean).join(' · ');
     el.panelTitle.textContent = source.title || 'Source';
     el.panelClaim.hidden = !claim;
     el.panelClaim.innerHTML = claim ? `<b>Cited for</b>${escapeHtml(claim)}` : '';
