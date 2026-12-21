@@ -89,9 +89,12 @@ function tidyAfterRemoval(text) {
     .replace(/[ \t]+$/gm, '');
 }
 
+// "... is declared. **Statute** [2]": the same weight tag without its bracket, after the sentence.
+const BARE_TAG_RE = new RegExp(`([.;:!?)\\]])[ \\t]*(\\*{1,2}|_)${KIND}(?:[ \\t]+[a-z]+){0,2}[.:]?\\2(?=[ \\t]*(?:\\[\\s*(?:Source|\\d)|$))`, 'gim');
+
 function cleanReferences(text) {
   const original = String(text || '');
-  const cleaned = stripReferenceBrackets(flattenNested(original));
+  const cleaned = stripReferenceBrackets(flattenNested(original)).replace(BARE_TAG_RE, '$1');
   return cleaned === original ? original : tidyAfterRemoval(cleaned);
 }
 

@@ -17,6 +17,8 @@ test('bracketed references and weight tags go, the source numbers stay', () => {
     ['- *Rangappa v. Mohan*, 7 May 2010 [Judgment: Supreme Court] [10]', '- *Rangappa v. Mohan*, 7 May 2010 [10]'],
     ['- *Meetings & Governance* [Book: 2026 edition] [4]', '- *Meetings & Governance* [4]'],
   ];
+  cases.push(['before a dividend is declared. **Statute** [2]', 'before a dividend is declared. [2]']);
+  cases.push(['1. **Statute** The Act applies [2].', '1. **Statute** The Act applies [2].']);
   for (const [given, expected] of cases) assert.equal(cleanReferences(given), expected);
 });
 
