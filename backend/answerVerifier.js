@@ -52,7 +52,7 @@ Then give ONE verdict:
 Rules:
 1. Be strict with statements of source. A passage on the same topic that does not state the claim does not support it. A provision number, percentage, amount, period or list in the claim must appear in the passage.
 2. Be fair to reasoning. A conclusion, an application of a definition to the question, or a sentence explaining how two provisions relate is SUPPORTED when it is consistent with the passages, even though no passage says it in those words. When unsure about reasoning, choose SUPPORTED.
-3. A claim about what a provision or definition says should cite the primary-law passage (type Legislation, Notification or Circular) when one states it: put that passage first in "sources", and leave out an article or paper that merely repeats it. A Book passage that states or explains the same point stays in "sources" after the primary-law passage.
+3. A claim about what a provision or definition says should cite the primary-law passage (type Legislation, Notification or Circular) when one states it: put that passage first in "sources", and leave out an article or paper that merely repeats it. A Book, Commentary or Procedure passage that states or explains the same point stays in "sources" after the primary-law passage. A sentence that says what a procedure note, commentary or book provides ("the CLA procedure note holds a draft resolution") has that passage in "sources".
 4. A claim that a class of persons is a "category", "type" or "sub-set" of a statutorily defined term is UNSUPPORTED unless the statutory definition itself lists that class. The opposite claim (that such a class is a compliance category and falls within the definition only if a limb is met) is reasoning and is SUPPORTED when the definition does not list the class.
 5. Where two passages give different figures for the same thing and one is a later amendment or newer primary text, a claim using the older figure as the current position is NOT_CURRENT.
 5B. Wording a passage itself says was replaced is not support: the quoted words in "for the words 'X', the words 'Y' shall be substituted", and anything after "prior to substitution it read as". A claim that states X, or the earlier wording, as the law now is NOT_CURRENT. A claim may combine the current text of the instrument with a later amendment only by applying the amendment to that text (the amended words replace the old ones), never by stating both versions as if both applied.
@@ -73,12 +73,13 @@ function passageBlock(results) {
   }).join('\n\n');
 }
 
-// A sentence that names a provision or gives a figure states law, whether or not it was cited.
+// A sentence that names a provision or a source, or gives a figure, states law, whether or not it was cited.
 const LEGAL_SPECIFIC_RE = new RegExp([
   '\\b(?:sections?|regulations?|rules?|schedule|clause|article|chapter)\\s*\\d',
   '\\d+(?:\\.\\d+)?\\s*(?:%|per\\s*cent|days?|weeks?|months?|years?|lakhs?|crores?)',
   '\\b(?:one|two|three|five|six|seven|nine|ten|twelve|fifteen|eighteen|twenty|thirty|forty|fifty|sixty|ninety)[- ]?(?:one|two|three|four|five|six|seven|eight|nine)?\\s+(?:per\\s*cent|days?|weeks?|months?|years?)',
   '\\b(?:rs\\.?|inr|usd)\\s*\\d',
+  '\\bprocedure note|\\bsecretarial standard|\\b(?:the|this) (?:commentary|guide|(?:companies )?act) (?:provides|states|requires|permits|says|explains|describes|notes|treats)\\b',
 ].join('|'), 'i');
 const ANY_MARKER_RE = /\[\s*(?:Sources?\s*)?\d{1,2}[^\]\n]{0,24}\]/i;
 const MIN_UNCITED_SENTENCE_CHARS = 40;
@@ -278,6 +279,25 @@ function applyVerification(answer, verdicts, results = []) {
     if (!binding.length) return numbers;
     return [...binding, ...numbers.filter((n) => explanatoryNumbers.has(n) && !binding.includes(n))];
   };
+  // "The CLA procedure note provides a draft Board resolution": the sentence names the kind of
+  // source it speaks of, so a passage of that kind stays (or is added) among its numbers.
+  const NAMED_KINDS = [['procedure', /\bprocedure note/i], ['commentary', /\b(?:commentary|the guide)\b/i], ['book', /\bbook\b/i]];
+  const withNamedKind = (claim, numbers) => {
+    const out = [...numbers];
+    for (const [kind, re] of NAMED_KINDS) {
+      if (!re.test(claim.sentence)) continue;
+      const ofKind = (n) => { const r = (results || [])[n - 1]; return !!r && (r.authority_tier === kind || (kind === 'book' && r.is_book)); };
+      if (out.some(ofKind)) continue;
+      const drafted = (claim.numbers || []).filter(ofKind);
+      if (drafted.length) { out.push(...drafted); continue; }
+      const about = supportTokens(claim.sentence);
+      const best = (results || []).map((r, i) => i + 1).filter(ofKind)
+        .map((n) => ({ n, score: supportScore(about, supportTokens(`${results[n - 1].doc_title || ''} ${chunkBody(results[n - 1])}`)) }))
+        .sort((a, b) => b.score - a.score)[0];
+      if (best && best.score >= 0.3) out.push(best.n);
+    }
+    return out;
+  };
   const stats = {
     claims: verdicts.length, supported: 0, reattributed: 0, removed: 0, removedSentences: [],
     skippedRemovals: false, keptToPreserveStructure: 0,
@@ -325,13 +345,14 @@ function applyVerification(answer, verdicts, results = []) {
     }
     if (claim.uncited) {
       // Reasoning stays as written. A statement of law gets the citation it was missing.
-      if (sources.length === 0) { stats.supported += 1; continue; }
+      const given = withNamedKind(claim, preferBinding(sources));
+      if (given.length === 0) { stats.supported += 1; continue; }
       stats.uncitedAttributed += 1;
-      rebuilt += `${answer.slice(cursor, claim.markerStart)} ${preferBinding(sources).map((n) => `[Source ${n}]`).join('')}`;
+      rebuilt += `${answer.slice(cursor, claim.markerStart)} ${given.map((n) => `[Source ${n}]`).join('')}`;
       cursor = claim.markerStart;
       continue;
     }
-    const kept = preferBinding(sources.length ? sources : claim.numbers);
+    const kept = withNamedKind(claim, preferBinding(sources.length ? sources : claim.numbers));
     const changed = kept.length !== claim.numbers.length || kept.some((n) => !claim.numbers.includes(n));
     if (changed) stats.reattributed += 1; else stats.supported += 1;
     const trailing = (claim.markerRun.match(/\s+$/) || [''])[0];

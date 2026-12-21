@@ -148,3 +148,18 @@ test('a first question in a project chat is read with the other chats of the pro
   assert.equal(seen, '');
   assert.equal(alone.standaloneQuery, 'What is a small company?');
 });
+
+test('a sentence that relies on the CLA procedure note keeps its number beside the statute', () => {
+  const { planVerification, parseVerdicts, applyVerification } = require('../answerVerifier');
+  const results = [
+    { authority_tier: 'legislation', source_table: 'Legislation', doc_title: 'Companies Act 2013', chunk_text: 'Section 123. The Board recommends the dividend and the members declare it.' },
+    { authority_tier: 'procedure', source_table: 'CLASE_Procedure_Details', doc_title: 'Board Resolution for recommendation of dividend', chunk_text: 'RESOLVED THAT the Board recommends a dividend per equity share for the financial year, draft Board resolution' },
+  ];
+  for (const markers of ['[Source 1][Source 2]', '[Source 1]', '']) {
+    const answer = `## Summary\nThe Board recommends the dividend; the CLA procedure note provides a draft Board resolution for the financial year ${markers}.`;
+    const claims = planVerification(answer, results);
+    const verdicts = parseVerdicts(JSON.stringify({ claims: [{ id: 1, verdict: 'SUPPORTED', sources: [1] }] }), claims.claims || claims, results.length);
+    const out = applyVerification(answer, verdicts, results).answer;
+    assert.match(out, /\[Source 1\]\[Source 2\]/);
+  }
+});
