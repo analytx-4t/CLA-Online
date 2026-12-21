@@ -112,7 +112,7 @@ def _heading_patterns(file_name):
         # a dash, "(1)" or the first sentence.
         patterns.append((re.compile(
             r"(?P<lead>^|\n|[.;:\]]\s*|(?P<num>\d[A-Z]{0,3}\.)\s*|[A-Z]{2,}\s+)\s*(?:\d{0,3}\[)?\s*(?P<h>" + body
-            + r")\s*(?P<end>[.:]\s*(?:-|\(1\)|\[|\(a\)|[A-Z])|-|$)", re.IGNORECASE), number, short))
+            + r")\s*(?P<end>[.:]\s*(?:-|\(1\)|\[|\(a\)|[A-Z])|-|(?:\d{0,3}\[)?\(1\)|$)", re.IGNORECASE), number, short))
     numbers = {number for number, _ in load_sections().get(key, [])}
     _patterns[key] = (patterns, numbers)
     return _patterns[key]
@@ -131,6 +131,11 @@ def _is_heading(match, short):
 
 
 NUMBERED_RE = re.compile(r"(?:^|\n|[.;:\]]\s)\s*(?:\d{0,3}\[)?(\d{1,3}[A-Z]{0,3})\.\s{0,3}(?:\d{0,3}\[)?\s*[A-Z][a-z]")
+
+
+# "6[142A. Validation for transfer ...": a section inserted by an amendment. The heading list,
+# made from the table of contents, does not always have it.
+INSERTED_RE = re.compile(r"(?<!\w)\d{1,3}\[\s*(\d{1,3})([A-Z]{0,3})\.\s{0,3}[A-Z][a-z]")
 
 
 def openings(body, file_name):
@@ -152,6 +157,11 @@ def openings(body, file_name):
         following = re.findall(r"\w+", text[match.end(1):match.end(1) + 80].lower())[:2]
         if any(h and following[:len(h)] == h for h in heads.get(number, [])):
             found.setdefault(match.start(), number)
+    for match in INSERTED_RE.finditer(text):
+        base, letters = match.group(1), match.group(2)
+        # It has to follow a section of this Act: "142A" after 142, "143" after 142.
+        if base + letters not in heads and (base if letters else str(int(base) - 1)) in heads:
+            found.setdefault(match.start(), base + letters)
     return sorted(found.items())
 
 
@@ -181,7 +191,8 @@ def _save_cache():
 
 
 def _signature(body):
-    return re.sub(r"\s+", " ", str(body or ""))[:80]
+    # The prefix is the version of the lookup: a placement by an older one is made again.
+    return "2|" + re.sub(r"\s+", " ", str(body or ""))[:80]
 
 
 def _neighbours(index, record_id, positions):
