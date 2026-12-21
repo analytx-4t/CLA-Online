@@ -83,7 +83,7 @@ test('overlapping chunks are joined back into the original text', () => {
   assert.equal(ranges[1].start, 35);
 });
 
-test('a book source shows the cited page with the pages either side, opened at the highlight', () => {
+test('a book source shows the whole section it comes from, opened at the highlight on the cited page', () => {
   const html = bookViewHtml({
     book: { title: 'Legal Doctrines & Principles', author: 'Dr. K R Chandratre', edition: '2026', publisher: 'Corporate Law Adviser' },
     fileName: 'Legal Doctrines & Principles_PRINT.pdf',
@@ -96,7 +96,10 @@ test('a book source shows the cited page with the pages either side, opened at t
   });
   assert.match(html, /<h1>Legal Doctrines &amp; Principles<\/h1>/);
   assert.match(html, /Dr\. K R Chandratre/);
-  assert.match(html, /Doctrine of indoor management/);
+  assert.match(html, /1\. Lifting of Corporate veil/);
+  // The rest of the section loads as the reader scrolls; the chapter's other sections are listed.
+  assert.match(html, /loading="lazy"[^>]*src="\/api\/book-page\.png\?[^"]*page=60&amp;cited=45"/);
+  assert.match(html, /Other sections of this chapter \(5\)/);
   assert.match(html, /data:image\/png;base64,PPPP[\s\S]*data:image\/png;base64,AAAA[\s\S]*data:image\/png;base64,NNNN/);
   assert.match(html, /Cited page/);
   assert.match(html, /data-hit="0\.4"/);

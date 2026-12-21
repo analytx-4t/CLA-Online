@@ -32,6 +32,14 @@ const TITLE_WAIT_MS = 8000;
 // Progress listeners by request id, fed by updateRequestProgress() in index.js.
 const progressListeners = new Map();
 
+// Questions being answered now, by chat: a reader who left the chat, reloaded or opened it on
+// another device sees that the answer is on its way.
+const running = new Map();
+function runningAsks(sessionId = null) {
+  const all = [...running.values()];
+  return sessionId ? all.filter((a) => a.session_id === sessionId) : all;
+}
+
 function notifyProgress(requestId, state) {
   const listener = requestId && progressListeners.get(requestId);
   if (listener) {
@@ -139,12 +147,21 @@ function createAskDelivery({ db, chatStore, generateFlash }) {
         userMessage = saved.message;
         isFirstQuestion = saved.isFirstQuestion;
         payload.session_id = sessionId;
+        // The chats of a project share their context.
+        const session = typeof chatStore.projectContext === 'function' ? await chatStore.getSession(sessionId) : null;
+        if (session && session.project_id) {
+          payload.project_context = await chatStore.projectContext(session.project_id, { exceptSession: sessionId, question });
+        }
       } catch (error) {
         console.error('[Chat] Could not save the question:', error?.message || error);
       }
     }
 
-    const cacheable = fromChat && question && !historyLength && !(Array.isArray(payload.attachments) && payload.attachments.length) && payload.no_cache !== true;
+    if (persist && userMessage) {
+      running.set(requestId, { session_id: sessionId, request_id: requestId, user_message_id: userMessage.message_id, started_at: new Date(startedAt).toISOString() });
+    }
+
+    const cacheable = fromChat && question && !historyLength && !payload.project_context && !(Array.isArray(payload.attachments) && payload.attachments.length) && payload.no_cache !== true;
 
     const realWriteHead = res.writeHead.bind(res);
     const realEnd = res.end.bind(res);
@@ -235,6 +252,7 @@ function createAskDelivery({ db, chatStore, generateFlash }) {
       } catch (error) {
         console.error('[Ask delivery] Post-processing failed:', error?.message || error);
       }
+      running.delete(requestId);
 
       if (stream) {
         progressListeners.delete(requestId);
@@ -286,6 +304,7 @@ function createAskDelivery({ db, chatStore, generateFlash }) {
         await finish(JSON.stringify({ error: 'The answer could not be completed.' }));
       }
       progressListeners.delete(requestId);
+      running.delete(requestId);
       clearInterval(heartbeat);
     }
   }
@@ -293,4 +312,4 @@ function createAskDelivery({ db, chatStore, generateFlash }) {
   return { deliver };
 }
 
-module.exports = { createAskDelivery, notifyProgress, clearAnswerCache, ensureCacheIndexes, cacheKey, progressListeners };
+module.exports = { runningAsks, createAskDelivery, notifyProgress, clearAnswerCache, ensureCacheIndexes, cacheKey, progressListeners };

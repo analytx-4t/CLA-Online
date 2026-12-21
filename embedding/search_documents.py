@@ -718,15 +718,18 @@ def search_pinecone_books(query_vec, top_k=8):
 # then case law, then editorial material (commentary and the CLA books). Articles fill what is left.
 PRIMARY_LAW_TOP_K = 12
 SECONDARY_TOP_K = 8
-SECONDARY_TABLES = ("CLASE_Commentary", "CLASE_Procedure_Details", "Articles", "Query")
-CANDIDATE_POOL_SIZE = 48
+# The explanatory tables, each searched on its own with the number of passages read from it:
+# searched together, articles took the places of the commentary and of CLA's procedure notes.
+SECONDARY_SEARCHES = (("CLASE_Commentary", 5), ("CLASE_Procedure_Details", 5), ("Articles", 6), ("Query", 3))
+CANDIDATE_POOL_SIZE = 54
 CANDIDATE_POOL_QUOTAS = (
     ("legislation", 12),
     ("notification_circular", 10),
     ("caselaw", 6),
     ("commentary", 5),
     ("article", 5),
-    ("procedure_query", 4),
+    ("procedure", 5),
+    ("query", 3),
     ("book", 6),
 )
 
@@ -745,7 +748,7 @@ def authority_bucket(chunk):
         return "commentary"
     if "art" in table:
         return "article"
-    return "procedure_query"
+    return "procedure" if "proc" in table else "query"
 
 
 def dual_retrieval(query_text, top_k_db=15, top_k_books=8, source_filter=None, inferred_sections=None, primary_act=None,
@@ -803,7 +806,8 @@ def dual_retrieval(query_text, top_k_db=15, top_k_books=8, source_filter=None, i
         s_vec = embed_query(primary_texts[0]) if primary_texts else None
         if s_vec is not None:
             db_searches.append((s_vec, SECONDARY_TOP_K, "CaseLaws"))
-            db_searches.append((s_vec, SECONDARY_TOP_K, list(SECONDARY_TABLES)))
+            for table, count in SECONDARY_SEARCHES:
+                db_searches.append((s_vec, count, table))
 
     tasks = [("db", s) for s in db_searches] + [("books", v) for v in book_searches]
 

@@ -9,12 +9,14 @@
 const JSZip = require('jszip');
 const { withCurrentDisclaimer, renumberByAppearance, stripAmendedTill } = require('./citations');
 const { stripNoAnswerLead } = require('./noAnswer');
+const { presentAnswer } = require('./answerPresentation');
 
 const FONT = 'Times New Roman';
 const DISCLAIMER_RE = /not legal advice|does not constitute legal advice/i;
 
 // An answer saved earlier: sources numbered in the order the text cites them, current disclaimer.
-function current(answer, sources) {
+function current(savedAnswer, savedSources) {
+  const { answer, sources } = presentAnswer(savedAnswer, savedSources);
   // A suggested question is a link in the chat ([question](#ask)); on paper it is plain text.
   const text = stripAmendedTill(stripNoAnswerLead(answer)).replace(/\[([^\]\n]{3,300})\]\(#ask\)/g, '$1');
   return renumberByAppearance(withCurrentDisclaimer(text), numbered(sources));
@@ -88,7 +90,6 @@ function sourceLine(source) {
   } else {
     if (source.type_label) parts.push(source.type_label);
     if (source.doc_date) parts.push(String(source.doc_date).slice(0, 10));
-    if (source.last_amended_note) parts.push(source.last_amended_note);
   }
   return parts.join(', ');
 }

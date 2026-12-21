@@ -74,7 +74,17 @@ function conversationBlock(history, earlierQuestions) {
   return parts.join('\n\n');
 }
 
-async function contextualizeUserQuery({ question, chatHistory = [], earlierQuestions = null, db = null, sessionId = null, generate = null }) {
+/** The other chats of the reader's project (chatStore.projectContext), as text. */
+function projectBlock(project, { answerChars = 700 } = {}) {
+  if (!project || !project.questions || !project.questions.length) return '';
+  const parts = [`QUESTIONS ASKED IN THE OTHER CHATS OF THIS PROJECT ("${clip(project.name, 80)}"):\n${project.questions.map((q) => `- [chat "${clip(q.chat, 70)}"] ${clip(q.question, 220)}`).join('\n')}`];
+  if (project.exchanges && project.exchanges.length) {
+    parts.push(`THE EXCHANGES CLOSEST TO THE LATEST QUESTION:\n${project.exchanges.map((e) => `Chat "${clip(e.chat, 70)}"\nUser: ${clip(e.question, 400)}\nAssistant: ${clip(plainAnswer(e.answer), answerChars)}`).join('\n\n')}`);
+  }
+  return parts.join('\n\n');
+}
+
+async function contextualizeUserQuery({ question, chatHistory = [], earlierQuestions = null, db = null, sessionId = null, generate = null, project = null }) {
   const rawQuestion = String(question || '').trim();
   if (!rawQuestion) {
     return { standaloneQuery: rawQuestion, isFollowUp: false, originalQuestion: rawQuestion };
@@ -92,13 +102,15 @@ async function contextualizeUserQuery({ question, chatHistory = [], earlierQuest
   if (history.length && history[history.length - 1].role === 'user' && String(history[history.length - 1].content).trim() === rawQuestion) {
     history = history.slice(0, -1);
   }
-  if (!history.some((h) => h.role === 'user')) {
+  const otherChats = projectBlock(project);
+  const hasHistory = history.some((h) => h.role === 'user');
+  if (!hasHistory && !otherChats) {
     return { standaloneQuery: rawQuestion, isFollowUp: false, originalQuestion: rawQuestion, history: [] };
   }
 
   const prompt = `You read a chat between a user and an Indian corporate-law research assistant, and decide how the LATEST question relates to it.
 
-${conversationBlock(history, earlierQuestions)}
+${hasHistory ? conversationBlock(history, earlierQuestions) : 'THIS CHAT HAS NO EARLIER TURNS.'}${otherChats ? `\n\n${otherChats}\n\nThe chats of a project share one matter. The latest question can build on another chat of the project: resolve it against that chat when it says so ("the other chat", "earlier", "the company we discussed") or cannot be understood without it. This chat comes first when both would fit. A question that is complete in itself is NEW, even when the project has dealt with a similar topic.` : ''}
 
 LATEST USER QUESTION:
 "${rawQuestion}"
@@ -167,4 +179,4 @@ Respond with JSON only:
   }
 }
 
-module.exports = { contextualizeUserQuery, heuristicFollowUp, conversationBlock };
+module.exports = { projectBlock, contextualizeUserQuery, heuristicFollowUp, conversationBlock };

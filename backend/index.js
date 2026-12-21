@@ -27,11 +27,13 @@ const { startDbSyncScheduler } = require('./dbSync/service');
 const { getEvaluationToggle } = require('./settingsStore');
 const { cohereRerank } = require('./cohereReranker');
 const { buildContextBlock, finalizeAnswer, normalizeAnswerStructure, chunksNeedingProvision, applyProvisionHints } = require('./citations');
-const { rankByAuthority, selectContext, describeRequest, definedTermsAskedAbout, splitInstruments } = require('./legalAuthority');
+const { projectBlock } = require('./contextualizer');
+const { rankByAuthority, selectContext, kindsAskedFor, describeRequest, definedTermsAskedAbout, splitInstruments } = require('./legalAuthority');
 const { verifyAnswer } = require('./answerVerifier');
 const { runReasoningAgent, splitAtSources } = require('./reasoningAgent');
 const { condenseIfLong } = require('./answerCondenser');
-const { prepareCitation, renderCitationPage, renderCitationNotFound, withFullText } = require('./citationPage');
+const { prepareCitation, renderCitationPage, renderCommentarySection, renderCitationNotFound, withFullText, wordsOf } = require('./citationPage');
+const { commentarySection, withCommentaryText, withWholeCommentary } = require('./commentaryTexts');
 // Tables whose complete text the source view reads from the CLA Online API when the index holds
 // less of a record (case laws indexed from the headnote only). Legislation is whole in the index.
 const FULL_TEXT_TABLES = new Set(['CaseLaws', 'Articles', 'Circular', 'Notifications', 'Query']);
@@ -47,6 +49,7 @@ const { createChatStore } = require('./chatStore');
 const { createAskDelivery, notifyProgress, ensureCacheIndexes, clearAnswerCache } = require('./askDelivery');
 const { handleWorkspaceRoutes } = require('./workspaceRoutes');
 const { enforceAnswerFormat } = require('./answerFormat');
+const { plainMarkers } = require('./answerPresentation');
 const { detectCatalogueIntent, detectCaseNames, runCatalogue } = require('./catalogue');
 
 let logfire;
@@ -907,6 +910,7 @@ async function performPrioritizedLegalSearch(retrievalQuery, originalQuestion = 
   const { context, stats } = selectContext(ranked, {
     usableBooks,
     relevanceIsCalibrated: hasCohereScores,
+    question: originalQuestion || retrievalQuery,
     historical: describeRequest(authorityContext).historical,
   });
 
@@ -986,7 +990,6 @@ async function addNewerAmendments(passages, authorityContext) {
     if (tierKeyOfPassage(p) !== 'legislation' || replaced(p)) continue;
     const later = seen.get(p.law_title || p.doc_title);
     if (!later) continue;
-    p.latest_amendments = later; // for the "last amended" note (amendmentNote.js)
     const dated = p.last_amended ? ` (Date of the latest amendment in this text, only for a question that asks for it: ${p.last_amended}.)` : '';
     p.currency_note = later.length
       ? `Consolidated text. A later amendment has been notified: ${later.map((a) => `${a.title} (notified ${a.date_text || a.date})`).join('; ')}. Its passages are supplied; where it changes a provision, state the provision as amended by it and cite it.${dated}`
@@ -1262,6 +1265,19 @@ async function startServer() {
         return;
       }
 
+      // Another section of the commentary, opened from the chapter list of a cited one.
+      if (path === '/api/commentary-section' && req.method === 'GET') {
+        const params = new URL(req.url, 'http://localhost').searchParams;
+        const theme = params.get('theme') === 'dark' ? 'dark' : 'light';
+        const embed = params.get('embed') === '1';
+        const section = commentarySection(params.get('id'));
+        res.writeHead(section ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(section
+          ? renderCommentarySection(section, { theme, embed })
+          : renderCitationNotFound({ theme, sourceTable: 'CLASE_Commentary', highlightText: '', title: '', embed }));
+        return;
+      }
+
       if (path === '/api/citation' && req.method === 'GET') {
         try {
           const urlParsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -1311,6 +1327,12 @@ async function startServer() {
                 console.warn('[Citation Endpoint] Full text not read:', fullErr.message);
               }
             }
+            // A commentary: the whole section as printed, with its footnotes linked and the other
+            // sections of its chapter one click away.
+            if (/commentary/i.test(String(sourceTable))) {
+              const section = commentarySection(recordId);
+              if (section) ({ details, citedIds: pageCitedIds } = withCommentaryText(details, section, citedIds));
+            }
             // The whole record is shown, with the words the answer relies on highlighted and the
             // page opened at them (the same in the panel and in a tab of its own).
             const pageOptions = {
@@ -1321,7 +1343,7 @@ async function startServer() {
             const prepared = prepareCitation(details, pageOptions);
             const spans = await extractSupportSpans({
               claims: claim,
-              paragraphs: prepared.candidates.map(i => prepared.paras[i].text),
+              paragraphs: prepared.candidates.map(i => wordsOf(prepared.paras[i].text)),
               models: highlightModels(),
             });
             htmlResponse = renderCitationPage(details, { ...pageOptions, prepared, marks: spans.ranges });
@@ -1555,7 +1577,8 @@ async function startServer() {
             chatHistory: payload.history || payload.chatHistory || [],
             earlierQuestions: Array.isArray(payload.earlier_questions) ? payload.earlier_questions : null,
             db,
-            sessionId: req.requestContext.sessionId
+            sessionId: req.requestContext.sessionId,
+            project: payload.project_context || null
           });
 
           const activeQuery = contextualResult.standaloneQuery || question.trim();
@@ -1992,7 +2015,10 @@ async function startServer() {
                 console.log(`[Catalogue] ${catalogueIntent.kind} "${catalogueIntent.label}": ${catalogue.result.total} record(s), ${catalogue.passages.length} passage(s)`);
               }
               const exactCasePassages = await casePromise;
-              const firstPass = Array.isArray(results) ? results : [];
+              // A question about the commentary gets the whole section, not the slice that matched.
+              const firstPass = kindsAskedFor(activeQuery).has('commentary')
+                ? withWholeCommentary(Array.isArray(results) ? results : [])
+                : (Array.isArray(results) ? results : []);
               reasoning = await runReasoningAgent({
                 question,
                 standaloneQuestion: activeQuery,
@@ -2001,6 +2027,7 @@ async function startServer() {
                 catalogueListing: catalogue ? catalogue.listing : '',
                 onTextDelta: typeof req.onAnswerDelta === 'function' ? req.onAnswerDelta : null,
                 history: chatSessionHistory,
+                projectContext: projectBlock(payload.project_context, { answerChars: 1500 }),
                 followUpType: contextualResult.isFollowUp ? (contextualResult.followUpType || 'follow_up') : null,
                 attachmentContext,
                 requestContext: req.requestContext,
@@ -2276,7 +2303,9 @@ What is the penalty for violating this provision?`;
             // is set by the question (route maps, requirement sweeps), so it is not shortened.
             // Client format: Summary, Analysis, Assumptions; no Position line, no Route map, no
             // Sources section (the chat lists the cited sources itself), no repeated points.
-            const formatted = enforceAnswerFormat(parsedResponse.answer);
+            // "[Regulation 3(5), Source 18]" is first reduced to its passage number, so every check
+            // below reads the citation (answerPresentation.js).
+            const formatted = enforceAnswerFormat(plainMarkers(parsedResponse.answer));
             console.log(`[RAG Endpoint] Format: ${JSON.stringify(formatted.stats)}`);
             const condensed = reasoning
               ? { answer: normalizeAnswerStructure(formatted.answer), stats: { condensed: false, reason: 'reasoning-agent-answer' } }
@@ -2330,7 +2359,7 @@ What is the penalty for violating this provision?`;
             const reviewed = await reviewAssumptions({ question: activeQuery, answer: verification.answer, generate: assumptionModel });
             if (reviewed.stats.items) console.log(`[Assumptions] ${JSON.stringify(reviewed.stats)}`);
             await addProvisionHints(reviewed.answer, results);
-            const finalized = finalizeAnswer(reviewed.answer, results);
+            const finalized = finalizeAnswer(reviewed.answer, results, { checked: !verification.stats.error });
             answerText = finalized.answer;
             const citedSources = finalized.sources;
 

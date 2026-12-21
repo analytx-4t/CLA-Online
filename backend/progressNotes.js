@@ -136,6 +136,7 @@ function noteForPassage(r, { topProvision = '' } = {}) {
   if (/circ/i.test(table)) return `Checking the circular “${shorten(title)}”`;
   if (/comm/i.test(table)) return `Reviewing the commentary on ${shorten(clean(r.sections || '') || title, 60)}`;
   if (/art/i.test(table)) return `Reading the article “${shorten(title)}”`;
+  if (/proc/i.test(table)) return `Checking CLA’s procedure “${shorten(title)}”`;
   if (/query/i.test(table)) return 'Checking related expert queries';
   return null;
 }

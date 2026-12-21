@@ -18,6 +18,7 @@
 
 const { repairLostCharacters, sourceTypeLabel, cleanBookTitle, supportTokens, supportScore } = require('./citations');
 const { lexicalSpans, claimsFrom } = require('./highlightSpans');
+const { withCommentaryText } = require('./commentaryTexts');
 
 function escapeHTML(value) {
   if (value === null || value === undefined) return '';
@@ -154,6 +155,7 @@ function splitPoints(text, kind) {
   const add = (re) => { re.lastIndex = 0; let m; while ((m = re.exec(text)) !== null) { cuts.add(m.index); if (m[0] === '') re.lastIndex += 1; } };
   // A line break followed by a lower-case word continues the sentence (a break in the stored text).
   if (kind === 'book') add(/\n\s*\n/g);
+  else if (kind === 'commentary') add(/\n/g); // one paragraph per line (commentaryTexts.js)
   else add(/\n(?!\s*\p{Ll})/gu);
   if (kind === 'case') {
     add(CATCHWORDS_INSIDE);
@@ -199,6 +201,17 @@ function paragraphs(text, kind) {
     const end = i + 1 < cuts.length ? cuts[i + 1] : text.length;
     const body = collapse(text.slice(start, end));
     if (!body) continue;
+    if (kind === 'commentary') {
+      const note = body.charCodeAt(0) - NOTE_START;
+      if (body.startsWith('## ')) push(text.indexOf('## ', start) + 3, end, 'heading');
+      else push(start, end, 'para');
+      const last = out[out.length - 1];
+      if (last && note > 0 && note < MAX_NOTES) {
+        last.footnote = String(note);
+        last.text = `${note}. ${collapse(last.text.slice(1)).replace(/^\d{1,3}\s*[.)]?\s+/, '')}`;
+      }
+      continue;
+    }
     if (kind === 'case') {
       const heading = body.match(CASE_HEADINGS);
       if (heading && heading[1] !== 'Held') {
@@ -236,18 +249,106 @@ function paragraphs(text, kind) {
   return out;
 }
 
+// Footnote numbers inside a text are kept as one private-use character each, so they never read
+// as part of a word or a figure: U+E000 + n is the reference, U+E400 + n starts the footnote.
+const NOTE_REF = 0xE000;
+const NOTE_START = 0xE400;
+const MAX_NOTES = 0x3FF;
+const NOTE_CHARS = /[\uE000-\uE7FF]/g;
+
+/** The words of a paragraph without its footnote numbers, same length (highlight ranges still fit). */
+function wordsOf(text) {
+  return String(text || '').replace(NOTE_CHARS, ' ');
+}
+
+/**
+ * Articles, circulars and similar texts lost their footnote links when they were exported: the
+ * number is glued to the word it follows ("stakeholders.3") and the notes stand at the end as
+ * "1. ...", "2. ...". Where both are found, in order, they are linked again.
+ */
+function linkEndNotes(paras, kind) {
+  if (kind !== 'other') return;
+  const numbered = [];
+  paras.forEach((p, i) => {
+    const m = p.kind === 'para' && p.text.match(/^\[?(\d{1,3})(?:[.\])]\s*|\s+)(?=[A-Z(“"'‘])/);
+    if (m) numbered.push({ i, n: Number(m[1]), lead: m[0].length });
+  });
+  let first = -1;
+  numbered.forEach((x, k) => { if (x.n === 1) first = k; });
+  if (first < 0 || numbered[first].i < paras.length * 0.4) return;
+  const notes = [numbered[first]];
+  for (const x of numbered.slice(first + 1)) if (x.n === notes[notes.length - 1].n + 1) notes.push(x);
+  if (notes.length < 2) return;
+
+  const refs = [];
+  let at = { i: 0, pos: 0 };
+  for (const note of notes) {
+    // Glued to a word or its closing punctuation, and not the start of "1.2" or "2nd" or "5%".
+    const re = new RegExp(`(?<=\\p{Ll}|\\p{L}{3}|[\\p{L})\\]][.,;:”’"')\\]]{1,3})${note.n}(?=[\\s,.;:)\\]”"]|$)(?!\\.\\d|[.,]\\d)`, 'u');
+    for (let i = at.i; i < notes[0].i; i += 1) {
+      const from = i === at.i ? at.pos : 0;
+      const m = re.exec(paras[i].text.slice(from));
+      if (!m) continue;
+      const pos = from + m.index;
+      refs.push({ i, pos, length: String(note.n).length, n: note.n });
+      at = { i, pos: pos + String(note.n).length };
+      break;
+    }
+  }
+  if (refs.length < Math.max(2, Math.ceil(notes.length * 0.6))) return;
+  for (const r of [...refs].reverse()) {
+    const p = paras[r.i];
+    p.text = `${p.text.slice(0, r.pos)}${String.fromCharCode(NOTE_REF + r.n)}${p.text.slice(r.pos + r.length)}`;
+  }
+  for (const note of notes) {
+    const p = paras[note.i];
+    p.footnote = String(note.n);
+    p.text = `${note.n}. ${p.text.slice(note.lead)}`;
+  }
+}
+
+const NATIVE_NUMBER = /^(\d{1,3})\s?\.\s*(?=[\p{L}“"'‘(\[])/u;
+
+/**
+ * The paragraph numbers a judgment prints itself: the longest run of numbers that starts at the
+ * beginning and keeps rising by one to three (a number lost in the text is allowed for).
+ * Numbered lists inside the judgment, quoted sections ("138. Dishonour of cheque ...") and
+ * quoted passages of other judgments fall outside it. Many recent judgments were stored without
+ * their numbers: a short run is then only a list or a quotation, and is not used.
+ */
+function nativeNumbers(body) {
+  const found = [];
+  body.forEach((p, i) => { const m = p.text.match(NATIVE_NUMBER); if (m) found.push({ i, n: Number(m[1]) }); });
+  const best = found.map((x) => ({ length: x.n <= 3 ? 1 : 0, from: -1 }));
+  let end = -1;
+  found.forEach((x, k) => {
+    for (let j = k - 1; j >= 0 && j >= k - 120; j -= 1) {
+      const step = x.n - found[j].n;
+      // On a tie the nearer paragraph wins, so a run stays in one piece.
+      if (step >= 1 && step <= 3 && best[j].length && best[j].length + 1 > best[k].length) best[k] = { length: best[j].length + 1, from: j };
+    }
+    if (best[k].length && (end < 0 || best[k].length > best[end].length)) end = k;
+  });
+  const chain = new Map();
+  for (let k = end; k >= 0; k = best[k].from) chain.set(found[k].i, found[k].n);
+  if (chain.size < 3 || (chain.size < 15 && chain.size < body.length * 0.25)) chain.clear();
+  return { chain, any: new Set(found.map((x) => x.i)) };
+}
+
 // Judgments are numbered paragraph by paragraph. Where the text carries its own numbers
-// ("1. The appellant ..."), those are used.
+// ("1. The appellant ..."), those are used, and nothing else is numbered: a number the judgment
+// does not print would be mistaken for one that can be cited. A headnote shown above the
+// judgment has no paragraph numbers.
 function numberParagraphs(paras) {
-  const body = paras.filter((p) => p.kind !== 'heading' && p.kind !== 'section');
-  const native = body.map((p) => { const m = p.text.match(/^(\d{1,3})\.\s+(?=\S)/); return m ? Number(m[1]) : null; });
-  const numbered = native.filter((n) => n !== null);
-  const useNative = numbered.length >= 3 && numbered.every((n, i) => i === 0 || n > numbered[i - 1]);
+  const judgment = paras.findIndex((p) => p.fullTextStart);
+  const body = paras.slice(Math.max(0, judgment)).filter((p) => p.kind !== 'heading' && p.kind !== 'section');
+  const { chain, any } = nativeNumbers(body);
+  const useNative = chain.size > 0;
   let counter = 0;
   body.forEach((p, i) => {
     if (useNative) {
-      if (native[i] !== null) { p.number = native[i]; p.text = p.text.replace(/^\d{1,3}\.\s+/, ''); }
-    } else {
+      if (chain.has(i)) { p.number = chain.get(i); p.native = true; p.text = p.text.replace(NATIVE_NUMBER, ''); }
+    } else if (!any.has(i)) {
       counter += 1;
       p.number = counter;
     }
@@ -295,6 +396,8 @@ function overlaps(p, range) {
 // renderCitationPage while it draws one page; pages are drawn synchronously).
 let footnoteTargets = null;
 let footnoteRefsSeen = null;
+// The paragraph numbers the judgment being drawn prints itself: "[Paras 14 - 16]" links to them.
+let paragraphTargets = null;
 
 function footnoteMarker(number) {
   if (!footnoteTargets || !footnoteTargets.has(number)) return `<sup class="fn">${number}</sup>`;
@@ -307,8 +410,15 @@ function decorate(text, kind) {
   return escapeHTML(kind === 'catchwords' ? text.replace(/\s+-\s+/g, ' – ') : text)
     // "2[a term ...": the number of the amendment footnote, printed small and linked to the footnote.
     .replace(/(^|[\s(“"])(\d{1,3})\[/g, (_, lead, number) => `${lead}${footnoteMarker(number)}[`)
+    .replace(NOTE_CHARS, (ch) => { const n = ch.charCodeAt(0) - NOTE_REF; return n > 0 && n < MAX_NOTES ? footnoteMarker(String(n)) : ''; })
     // "[Paras 14 -16]": the paragraphs of the judgment a headnote comes from.
-    .replace(/\[\s*(Paras?)\s*([^\]]{1,40}?)\s*\]/g, (_, word, refs) => `<span class="para-ref" title="Paragraphs of the judgment">${word === 'Para' ? 'Para' : 'Paras'} ${escapeHTML(refs.replace(/\s*-\s*/g, '–').replace(/&amp;/g, '&'))}</span>`)
+    .replace(/\[\s*(Paras?)\s*([^\]]{1,40}?)\s*\]/g, (_, word, refs) => {
+      const label = `${word === 'Para' ? 'Para' : 'Paras'} ${escapeHTML(refs.replace(/\s*-\s*/g, '–').replace(/&amp;/g, '&'))}`;
+      const first = (refs.match(/\d{1,3}/) || [])[0];
+      return paragraphTargets && first && paragraphTargets.has(Number(first))
+        ? `<a class="para-ref" href="#para-${first}" title="Go to this paragraph of the judgment">${label}</a>`
+        : `<span class="para-ref" title="Paragraphs of the judgment">${label}</span>`;
+    })
     .replace(/\b(Held, (?:yes|no)\b)/g, '<strong class="held">$1</strong>');
 }
 
@@ -340,7 +450,7 @@ function sectionParts(p) {
 }
 
 function paragraphHTML(p, { ranges, numbered, word }) {
-  if (p.kind === 'heading') return `<h3 class="doc-heading">${escapeHTML(chapterText(p.text))}</h3>`;
+  if (p.kind === 'heading') return `<h3 class="doc-heading">${decorate(chapterText(p.text), p.kind)}</h3>`;
   if (p.kind === 'section') {
     const { number, title } = sectionParts(p);
     return `<h3 class="doc-heading section-heading">${number ? `<span class="sec-no">${escapeHTML(`${word} ${number}`)}</span>` : ''}${escapeHTML(title)}</h3>`;
@@ -354,7 +464,7 @@ function paragraphHTML(p, { ranges, numbered, word }) {
   }
   const body = inlineHTML(p.text, ranges, p.kind);
   if (numbered && p.number != null) {
-    return `<div class="${cls} numbered"><span class="pnum" aria-label="Paragraph ${p.number}">${p.number}</span><div class="ptext">${body}</div></div>`;
+    return `<div class="${cls} numbered"${p.native ? ` id="para-${p.number}"` : ''}><span class="pnum" aria-label="Paragraph ${p.number}">${p.number}</span><div class="ptext">${body}</div></div>`;
   }
   return `<div class="${cls}"><div class="ptext">${body}</div></div>`;
 }
@@ -446,6 +556,22 @@ const PAGE_STYLES = `
     .para.footnote { font-size:0.92em; color:var(--muted); scroll-margin-top:60px; }
     .para.footnote .fn-back { font:700 0.8em 'Inter', system-ui, sans-serif; color:var(--primary); text-decoration:none; margin-right:4px; }
     .para.footnote:target, sup.fn a:target { background:var(--primary-soft); border-radius:4px; }
+    a.para-ref { text-decoration:none; }
+    a.para-ref:hover { border-color:var(--primary); }
+    .para.numbered { scroll-margin-top:72px; }
+    .para.numbered:target { background:var(--primary-soft); border-radius:6px; }
+    .chapter-list { padding:10px 36px; border-bottom:1px solid var(--border); font-size:0.86rem; }
+    .chapter-list summary { cursor:pointer; font-weight:600; color:var(--primary); }
+    .chapter-list .count { color:var(--muted); font-weight:500; }
+    .chapter-list ul { list-style:none; margin:8px 0 2px; max-height:320px; overflow:auto; }
+    .chapter-list li > * { display:flex; gap:10px; padding:7px 8px; border-radius:6px; color:var(--text); text-decoration:none; line-height:1.4; }
+    .chapter-list li a:hover { background:var(--primary-soft); }
+    .chapter-list li[aria-current] > span { background:var(--primary-soft); font-weight:700; }
+    .chapter-list .sec-no, .section-nav .sec-no { color:var(--primary); font-weight:700; min-width:34px; flex:0 0 auto; }
+    .section-nav { display:flex; justify-content:space-between; gap:12px; padding:14px 36px 22px; border-top:1px solid var(--border); }
+    .section-nav .btn { max-width:48%; text-align:left; line-height:1.35; }
+    .section-nav .btn.next { text-align:right; }
+    .section-nav .sec-no { min-width:0; }
     .full-text-break { font:700 0.78rem 'Inter', system-ui, sans-serif; text-transform:uppercase; letter-spacing:0.08em; color:var(--primary); border-top:1px solid var(--border); padding-top:14px; margin:26px 0 12px; }
     .content-body .ptext { text-align:justify; text-justify:inter-word; hyphens:auto; -webkit-hyphens:auto; }
     .content-body.full .passage.cited { border-left:3px solid var(--cite-border); background:var(--cite-bg); padding:8px 12px 2px 14px; margin:6px 0 16px -17px; border-radius:0 8px 8px 0; }
@@ -470,6 +596,9 @@ const PAGE_STYLES = `
     body.embed .meta-grid { padding:10px 20px 14px; gap:10px 16px; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); }
     body.embed .cite-banner { padding:8px 20px; font-size:0.82rem; position:sticky; top:0; z-index:2; }
     body.embed .content-body { padding:16px 20px 22px; font-size:1.04rem; }
+    body.embed .chapter-list { padding:9px 20px; }
+    body.embed .section-nav { padding:12px 20px 20px; }
+    body.embed .cite-banner .btn { padding:4px 9px; font-size:0.78rem; }
     body.embed .doc-note { padding:10px 20px 14px; }
 `;
 
@@ -521,6 +650,19 @@ const PAGE_SCRIPT = `
       if (next) next.addEventListener('click', function () { show(position + 1, true); });
       var jump = document.getElementById('jumpToCited');
       if (jump) jump.addEventListener('click', function () { show(position, true); });
+      var start = document.getElementById('toStart');
+      if (start) start.addEventListener('click', function () { window.scrollTo({ top: 0, behavior: 'smooth' }); });
+      // From another section of the commentary, back to the passage the answer cited.
+      var CITED = 'cla-cited-page';
+      var back = document.getElementById('backToCited');
+      try {
+        if (cited.length) sessionStorage.setItem(CITED, location.pathname + location.search);
+        else if (back && sessionStorage.getItem(CITED)) {
+          back.hidden = false;
+          back.addEventListener('click', function () { location.href = sessionStorage.getItem(CITED); });
+        }
+      } catch (e) {}
+      if (!cited.length) return;
       // Land on the passage the reader clicked from, and again once the fonts have settled the layout.
       show(position, false);
       window.addEventListener('load', function () { show(position, false); });
@@ -587,12 +729,11 @@ function prepareCitation(details, options = {}) {
   const table = String(doc.source_table || '');
   const isCase = /case/i.test(table);
   const isLegislation = /legis/i.test(table);
-  const kind = isBook ? 'book' : isCase ? 'case' : isLegislation ? 'legislation' : 'other';
+  const kind = details.commentary ? 'commentary' : isBook ? 'book' : isCase ? 'case' : isLegislation ? 'legislation' : 'other';
 
   const citedPositions = findCitedChunks(chunks, options.citedIds, options.highlightText);
   const { text, ranges } = joinChunks(chunks, { reflow: isBook });
   const paras = paragraphs(text, kind);
-  if (isCase) numberParagraphs(paras);
   const citedRanges = citedPositions.map((p) => ranges[p]);
   paras.forEach((p) => {
     p.cited = citedRanges.some((r) => overlaps(p, r));
@@ -608,6 +749,8 @@ function prepareCitation(details, options = {}) {
     const first = paras.find((p) => p.start >= ranges[fullFrom].start);
     if (first) first.fullTextStart = true;
   }
+  if (isCase) numberParagraphs(paras);
+  linkEndNotes(paras, kind);
   return { doc, chunks, paras, candidates: candidateParagraphs(paras, kind), isBook, isCase, isLegislation, kind, table };
 }
 
@@ -717,16 +860,19 @@ function candidateParagraphs(paras, kind) {
 
 /** Drops the candidates farthest from the cited paragraphs until the text fits the model's budget. */
 function trimToBudget(paras, candidates, cited) {
-  const distance = (i) => Math.min(...cited.map((c) => Math.abs(c - i)));
-  const kept = [...candidates];
-  let total = kept.reduce((sum, i) => sum + Math.min(paras[i].text.length, 2400), 0);
-  while (total > MAX_CANDIDATE_CHARS && kept.length > 1) {
-    let far = 0;
-    kept.forEach((i, k) => { if (distance(i) > distance(kept[far])) far = k; });
-    total -= Math.min(paras[kept[far]].text.length, 2400);
-    kept.splice(far, 1);
+  const length = (i) => Math.min(paras[i].text.length, 2400);
+  let total = candidates.reduce((sum, i) => sum + length(i), 0);
+  if (total <= MAX_CANDIDATE_CHARS) return [...candidates];
+  // Distances are worked out once: a long record can have thousands of paragraphs.
+  const all = cited === candidates || cited.length === candidates.length;
+  const distance = new Map(candidates.map((i) => [i, all ? 0 : cited.reduce((d, c) => Math.min(d, Math.abs(c - i)), Infinity)]));
+  const kept = new Set(candidates);
+  for (const i of [...candidates].sort((a, b) => distance.get(b) - distance.get(a) || b - a)) {
+    if (total <= MAX_CANDIDATE_CHARS || kept.size <= 1) break;
+    total -= length(i);
+    kept.delete(i);
   }
-  return kept;
+  return candidates.filter((i) => kept.has(i));
 }
 
 /**
@@ -753,11 +899,11 @@ function renderCitationPage(details, options = {}) {
   const rangesAt = new Map(candidates.map((i, k) => [i, marks[k] || []]));
 
   // Only the paragraphs that hold highlighted words are shown.
-  let shown = candidates.filter((i) => rangesAt.get(i).length);
+  let shown = options.browse ? [] : candidates.filter((i) => rangesAt.get(i).length);
   // Nothing matched closely (the sentence is the answer's own reasoning, or it paraphrases
   // loosely): the paragraph closest to the sentence, a cited one when as close, with its
   // closest clause marked. Only when it shares no word at all is it shown without a mark.
-  if (!shown.length && candidates.length) {
+  if (!options.browse && !shown.length && candidates.length) {
     const claimTokens = supportTokens(claims.join(' '));
     const ranked = candidates
       .map((i) => ({ i, score: claimTokens.size ? supportScore(claimTokens, supportTokens(paras[i].text)) : 0 }))
@@ -777,6 +923,7 @@ function renderCitationPage(details, options = {}) {
     // the reader can step through, and the page opens at the first.
     footnoteTargets = new Set(paras.filter((p) => p.footnote).map((p) => p.footnote));
     footnoteRefsSeen = new Set();
+    paragraphTargets = new Set(paras.filter((p) => p.native).map((p) => p.number));
     try {
       const shownSet = new Set(shown);
       let open = false;
@@ -800,6 +947,7 @@ function renderCitationPage(details, options = {}) {
     } finally {
       footnoteTargets = null;
       footnoteRefsSeen = null;
+      paragraphTargets = null;
     }
   }
 
@@ -858,14 +1006,20 @@ function renderCitationPage(details, options = {}) {
 
   const passageCount = full ? blockCount : blocks.length;
   const many = passageCount > 1;
+  const commentary = details.commentary || null;
   const lead = unmarked
     ? (many ? 'Passages cited in the answer' : 'Passage cited in the answer')
     : 'Highlighted: the words the answer relies on';
-  const fullNote = full ? (details.full_text === 'appended' && isCase ? ' · headnote and full judgment' : ' · complete text') : '';
-  const banner = '<div class="cite-banner">' +
+  const fullNote = !full || details.complete === false ? '' : isCase ? (details.full_text === 'appended' ? ' · complete case: headnote and full judgment' : ' · complete case') : commentary ? ' · whole section' : ' · complete text';
+  const jumps = full ? '<button class="btn" id="toStart" type="button">From the beginning</button><button class="btn" id="jumpToCited" type="button">Cited passage</button>' : '';
+  const banner = options.browse
+    ? '<div class="cite-banner"><span>Commentary<span class="count"> · whole section</span></span><span class="nav-actions"><button class="btn" id="backToCited" type="button" hidden>&larr; Back to the cited passage</button></span></div>'
+    : '<div class="cite-banner">' +
     `<span>${lead}${fullNote ? `<span class="count">${escapeHTML(fullNote)}</span>` : ''}</span>` +
-    (many ? `<span class="nav-actions"><span class="count" id="citedCount">Passage 1 of ${passageCount}</span><button class="btn" id="prevCited" type="button" aria-label="Previous passage">&lsaquo;</button><button class="btn" id="nextCited" type="button" aria-label="Next passage">&rsaquo;</button></span>` : '') +
-    '</div>';
+    `<span class="nav-actions">${jumps}` +
+    (many ? `<span class="count" id="citedCount">Passage 1 of ${passageCount}</span><button class="btn" id="prevCited" type="button" aria-label="Previous passage">&lsaquo;</button><button class="btn" id="nextCited" type="button" aria-label="Next passage">&rsaquo;</button>` : '') +
+    '</span></div>';
+  const chapter = commentary ? chapterHTML(commentary, options) : { list: '', foot: '' };
 
   const body = `      <div class="header-bar">
         <span class="badge">${escapeHTML(typeLabel)}</span>
@@ -873,10 +1027,39 @@ function renderCitationPage(details, options = {}) {
         ${subtitle ? `<div class="document-subtitle">${escapeHTML(subtitle)}</div>` : ''}
       </div>
       ${meta ? `<div class="meta-grid">${meta}</div>` : ''}
-      ${banner}
-      <div class="content-body${full ? ' full' : ''}">${content}</div>`;
+      ${banner}${chapter.list}
+      <div class="content-body${full ? ' full' : ''}">${content}</div>${chapter.foot}`;
 
-  return pageShell({ title, theme: options.theme, body, typeLabel, embed: options.embed, mode: full ? 'full' : 'cited' });
+  return pageShell({ title, theme: options.theme, body, typeLabel, embed: options.embed, mode: options.browse ? 'browse' : full ? 'full' : 'cited' });
+}
+
+/** The chapter of a commentary section: a list of its sections, and links to the ones before and after. */
+function chapterHTML(section, options) {
+  const { chapter } = section;
+  const short = section.complete === false
+    ? '<div class="doc-note"><span>The text of this section held in the chatbot’s database ends here.</span></div>' : '';
+  if (!chapter || chapter.sections.length < 2) return { list: '', foot: short };
+  const query = new URLSearchParams({ theme: options.theme === 'dark' ? 'dark' : 'light' });
+  if (options.embed) query.set('embed', '1');
+  const link = (s) => `/api/commentary-section?id=${encodeURIComponent(s.id)}&amp;${escapeHTML(query.toString())}`;
+  const name = (s) => `${s.no ? `<span class="sec-no">${escapeHTML(s.no)}</span>` : ''}${escapeHTML(repairLostCharacters(s.title || ''))}`;
+  const at = chapter.sections.findIndex((s) => s.id === section.id);
+  const items = chapter.sections.map((s) => (s.id === section.id
+    ? `<li aria-current="true"><span>${name(s)}</span></li>`
+    : `<li><a href="${link(s)}">${name(s)}</a></li>`)).join('');
+  const before = chapter.sections[at - 1];
+  const after = chapter.sections[at + 1];
+  return {
+    list: `<details class="chapter-list"><summary>${escapeHTML(chapter.no ? `Chapter ${chapter.no} — ${chapter.title}` : chapter.title)}<span class="count"> · all ${chapter.sections.length} sections of the chapter</span></summary><ul>${items}</ul></details>`,
+    foot: `${short}<nav class="section-nav" aria-label="Sections of the chapter">${before ? `<a class="btn" href="${link(before)}">&lsaquo; ${name(before)}</a>` : '<span></span>'}${after ? `<a class="btn next" href="${link(after)}">${name(after)} &rsaquo;</a>` : '<span></span>'}</nav>`,
+  };
+}
+
+/** Any section of the commentary, read from the chapter list of a cited one. */
+function renderCommentarySection(section, options = {}) {
+  const base = { document: { source_table: 'CLASE_Commentary', record_id: section.id, title: section.title, law_title: 'Guide to Companies Act 2013', sections: section.no ? `Section ${section.no}` : null }, chunks: [] };
+  const { details } = withCommentaryText(base, section);
+  return renderCitationPage(details, { ...options, browse: true });
 }
 
 /**
@@ -898,7 +1081,9 @@ module.exports = {
   withFullText,
   prepareCitation,
   renderCitationPage,
+  renderCommentarySection,
   renderCitationNotFound,
+  wordsOf,
   findCitedChunks,
   escapeHTML,
   // for tests

@@ -28,6 +28,12 @@ function cleanText(value, max) {
   return String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
+const COMMON_WORDS = new Set('the and for are was were with that this from have has had not but can could may shall will would should what when where which who whom how why under into upon any all also about does did been being its their there then than such company companies act section law legal india indian please tell explain'.split(' '));
+/** The words of a text that say what it is about. */
+function contentWords(text) {
+  return new Set((String(text || '').toLowerCase().match(/[a-z]{3,}|\d{2,4}/g) || []).filter((w) => !COMMON_WORDS.has(w)).map((w) => w.replace(/(?:ies|es|s)$/, '')));
+}
+
 function newSessionId() {
   return `c-${randomUUID()}`;
 }
@@ -200,6 +206,46 @@ function createChatStore(db, { generateTitle = null } = {}) {
     return docs.map((m) => String(m.content || '').trim()).filter(Boolean);
   }
 
+  /**
+   * What the other chats of the same project hold, for a new question in one of them: the
+   * questions asked there (newest chats first) and the exchanges closest to this question.
+   */
+  async function projectContext(projectId, { exceptSession = null, question = '', maxChats = 25, maxExchanges = 4 } = {}) {
+    if (!isValidId(projectId)) return null;
+    const project = await projects.findOne({ project_id: projectId });
+    if (!project) return null;
+    const chats = (await sessions.find({ project_id: projectId }).sort({ last_message_at: -1 }).limit(maxChats + 1).toArray())
+      .filter((s) => s.session_id !== exceptSession)
+      .slice(0, maxChats);
+    if (!chats.length) return null;
+    const titles = new Map(chats.map((s, i) => [s.session_id, { title: s.title || 'Chat', order: i }]));
+    const docs = await messages
+      .find({ session_id: { $in: [...titles.keys()] } })
+      .sort({ session_id: 1, sequence_number: 1, created_at: 1 })
+      .project({ session_id: 1, role: 1, content: 1, 'metadata.error': 1, 'metadata.no_answer': 1 })
+      .limit(600)
+      .toArray();
+    const exchanges = [];
+    docs.forEach((m, i) => {
+      if (m.role !== 'user' || !String(m.content || '').trim()) return;
+      const next = docs[i + 1];
+      const answered = next && next.session_id === m.session_id && next.role === 'assistant' && !(next.metadata && (next.metadata.error || next.metadata.no_answer));
+      exchanges.push({ ...titles.get(m.session_id), at: i, question: String(m.content).trim(), answer: answered ? String(next.content || '') : '' });
+    });
+    if (!exchanges.length) return null;
+    const wanted = contentWords(question);
+    const shared = (text) => { let n = 0; for (const w of contentWords(text)) if (wanted.has(w)) n += 1; return n; };
+    const ranked = exchanges
+      .filter((e) => e.answer)
+      .map((e) => ({ ...e, score: shared(`${e.question} ${e.title}`) * 2 + Math.min(shared(e.answer.slice(0, 2500)), 6) }))
+      .sort((a, b) => b.score - a.score || a.order - b.order || b.at - a.at);
+    return {
+      name: project.name,
+      questions: [...exchanges].sort((a, b) => a.order - b.order || a.at - b.at).slice(0, 40).map(({ title, question: q }) => ({ chat: title, question: q.slice(0, 300) })),
+      exchanges: ranked.slice(0, maxExchanges).map(({ title, question: q, answer }) => ({ chat: title, question: q.slice(0, 600), answer: answer.slice(0, 2500) })),
+    };
+  }
+
   async function nextSequence(sessionId) {
     const last = await messages.find({ session_id: sessionId }).sort({ sequence_number: -1 }).limit(1).toArray();
     return (last[0] && Number(last[0].sequence_number)) ? Number(last[0].sequence_number) + 1 : 1;
@@ -239,7 +285,8 @@ function createChatStore(db, { generateTitle = null } = {}) {
   }
 
   async function saveAnswer({ sessionId, content, metadata = {} }) {
-    if (!isValidId(sessionId)) return null;
+    // A chat deleted while its answer was being prepared keeps nothing.
+    if (!(await getSession(sessionId))) return null;
     const message = {
       message_id: randomUUID(),
       session_id: sessionId,
@@ -374,6 +421,7 @@ function createChatStore(db, { generateTitle = null } = {}) {
     questionBefore,
     recentHistory,
     questionsOf,
+    projectContext,
     saveQuestion,
     saveAnswer,
     titleAfterFirstAnswer,

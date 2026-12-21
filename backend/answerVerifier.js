@@ -206,8 +206,13 @@ function guardFigures(verdicts, results, question = '') {
     // Each figure has to be in at least one of the cited passages.
     const covered = figures.every((figure) => cited.some((n) => statesFigure(passages[n - 1] || '', figure)));
     if (covered) return item;
+    // "30 days" stands in many provisions: the passage that is also about the sentence comes first.
+    const about = supportTokens(item.claim.sentence);
+    const closeness = (n) => supportScore(about, supportTokens(`${results[n - 1].doc_title || ''} ${results[n - 1].provision_ref || ''} ${chunkBody(results[n - 1])}`));
     const candidates = passages.map((_, i) => i + 1).filter((n) => states(n, figures))
-      .sort((a, b) => Number(isBinding(b)) - Number(isBinding(a)) || a - b);
+      .map((n) => ({ n, score: closeness(n) }))
+      .sort((a, b) => Number(isBinding(b.n) && b.score >= 0.25) - Number(isBinding(a.n) && a.score >= 0.25) || b.score - a.score || a.n - b.n)
+      .map((c) => c.n);
     if (candidates.length) {
       const keep = cited.filter((n) => figures.some((figure) => statesFigure(passages[n - 1] || '', figure)) && isBinding(n));
       return { ...item, verdict: 'WRONG_SOURCE', sources: [...new Set([candidates[0], ...keep])], figureGuard: 'reattributed' };
@@ -263,13 +268,15 @@ function tidyAfterRemoval(text) {
 function applyVerification(answer, verdicts, results = []) {
   // Passage numbers of binding authority. Unknown when the passages carry no authority tier.
   const bindingNumbers = new Set((results || []).map((r, i) => (BINDING_TIERS.has(r && r.authority_tier) ? i + 1 : null)).filter(Boolean));
-  // CLA books are the publisher's own treatises: one that supports a claim stays cited after
-  // the binding authority instead of being dropped from the answer's sources.
-  const bookNumbers = new Set((results || []).map((r, i) => (r && (r.is_book || r.authority_tier === 'book') ? i + 1 : null)).filter(Boolean));
+  // CLA's books, commentary and procedure notes: one that supports a claim stays cited
+  // after the binding authority instead of being dropped from the answer's sources (the reader
+  // expects to see the commentary or the procedure beside the statute).
+  const EXPLANATORY = new Set(['book', 'commentary', 'procedure']);
+  const explanatoryNumbers = new Set((results || []).map((r, i) => (r && (r.is_book || EXPLANATORY.has(r.authority_tier)) ? i + 1 : null)).filter(Boolean));
   const preferBinding = (numbers) => {
     const binding = numbers.filter((n) => bindingNumbers.has(n));
     if (!binding.length) return numbers;
-    return [...binding, ...numbers.filter((n) => bookNumbers.has(n) && !binding.includes(n))];
+    return [...binding, ...numbers.filter((n) => explanatoryNumbers.has(n) && !binding.includes(n))];
   };
   const stats = {
     claims: verdicts.length, supported: 0, reattributed: 0, removed: 0, removedSentences: [],

@@ -17,7 +17,8 @@
  *   POST   /api/chat/messages/:id/feedback         { rating: 'up'|'down'|null, comment?, categories? } (detailed: to the admin Feedback Logs)
  *   GET    /api/projects    POST /api/projects { name }
  *   PATCH  /api/projects/:id { name }   DELETE /api/projects/:id
- *   GET    /api/book-view?file=&page=&q=           the cited book page (highlighted) with the page either side, no download
+ *   GET    /api/book-view?file=&page=&q=           the whole section of the book, open at the cited page (highlighted), no download
+ *   GET    /api/book-view?file=&page=&browse=1     any other section of the same book
  *   GET    /api/book-page.png?file=&page=&cited=&q=  one rendered book page
  */
 
@@ -27,14 +28,18 @@ const { answerToDocx, answerToPrintHtml, exportFileName, chatToPlainText } = req
 const { extractSupportSpans, rangesToPhrases, lexicalSpans, claimsFrom } = require('./highlightSpans');
 const { recordAnswerFeedback } = require('./feedbackLearning');
 const { stripAmendedTill } = require('./citations');
+const { presentAnswer } = require('./answerPresentation');
+const { runningAsks } = require('./askDelivery');
+const { sectionAt, pageLabel } = require('./bookSections');
 
 const ATTACHMENTS_ENABLED = String(process.env.ATTACHMENTS_ENABLED || 'false').toLowerCase() === 'true';
 // How far a reader may page away from the cited page in the book viewer.
 const BOOK_PAGE_WINDOW = Number(process.env.BOOK_PAGE_WINDOW || 2);
 
-// The viewer only ever shows a few pages around a citation; a visitor asking for far more
-// distinct pages than reading answers needs is copying the book, and is refused for a while.
-const BOOK_PAGE_LIMIT = Number(process.env.BOOK_PAGE_LIMIT || 80);
+// The viewer shows the section a citation comes from, page by page as the reader scrolls; a
+// visitor asking for far more distinct pages than reading answers needs is copying the book,
+// and is refused for a while.
+const BOOK_PAGE_LIMIT = Number(process.env.BOOK_PAGE_LIMIT || 300);
 const BOOK_PAGE_PERIOD_MS = 60 * 60 * 1000;
 const pageRequests = new Map();
 function visitorOf(req) {
@@ -54,7 +59,7 @@ function allowBookPage(req, pageKey, now = Date.now()) {
   entry.pages.add(pageKey);
   return true;
 }
-const BOOK_IMAGE_CACHE_SIZE = 60;
+const BOOK_IMAGE_CACHE_SIZE = 120;
 
 const EXAMPLE_QUESTIONS = [
   'Does a private company need shareholder approval for a rights issue of shares?',
@@ -63,9 +68,12 @@ const EXAMPLE_QUESTIONS = [
   'Can a foreign national be a director of an Indian private company?',
 ];
 
-// Answers saved earlier can say up to when a text is amended (see stripAmendedTill).
+// Answers saved earlier can say up to when a text is amended (see stripAmendedTill), carry
+// bracketed references beside the source numbers and the old "last amended" note (presentAnswer).
 function asShown(message) {
-  return message && message.role === 'assistant' ? { ...message, content: stripAmendedTill(message.content) } : message;
+  if (!message || message.role !== 'assistant') return message;
+  const { answer, sources } = presentAnswer(stripAmendedTill(message.content), message.metadata && message.metadata.sources);
+  return { ...message, content: answer, metadata: { ...(message.metadata || {}), sources } };
 }
 
 function sendJson(res, status, body) {
@@ -131,20 +139,25 @@ function cacheImage(key, value) {
   if (imageCache.size > BOOK_IMAGE_CACHE_SIZE) imageCache.delete(imageCache.keys().next().value);
 }
 
-function clampPage(page, cited, total) {
+function clampPage(page, cited, total, fileName) {
   const n = Math.round(Number(page)) || cited || 1;
+  // Any page of the chapter the passage comes from.
+  const found = sectionAt(fileName, cited || n);
+  if (found) return Math.min(Math.max(n, found.chapter.start), found.chapter.end);
   const lo = Math.max(1, (cited || n) - BOOK_PAGE_WINDOW);
   const hi = Math.min(total || Infinity, (cited || n) + BOOK_PAGE_WINDOW);
   return Math.min(Math.max(n, lo), hi);
 }
 
 /**
- * The cited page of a book as printed, with the page before and the page after it: the book's
- * name, author and edition, the chapter and heading the passage sits under, then the three pages.
- * The view opens on the cited page at the highlighted words. When the printed page cannot be
- * rendered, the cited text is shown instead.
+ * The section of a book a passage comes from, as printed: the book's name, author and edition,
+ * the chapter and heading, then every page of the section. The view opens on the cited page at
+ * the highlighted words; the pages around it come with the view and the others load as the
+ * reader scrolls to them. The other sections of the chapter are listed. With `browse` it is one
+ * of those sections, from its first page. When the printed page cannot be rendered, the cited
+ * text is shown instead.
  */
-function bookViewHtml({ book, fileName, view, query, embed, theme }) {
+function bookViewHtml({ book, fileName, view, query, embed, theme, browse = 0 }) {
   const title = book ? book.title : String(fileName || '').replace(/\.pdf$/i, '').replace(/_PRINT.*$/i, '').replace(/_/g, ' ');
   const author = book && book.author ? book.author : '';
   const details = book ? [book.edition ? `${book.edition} edition` : '', book.publisher || ''].filter(Boolean).join(' · ') : '';
@@ -155,11 +168,35 @@ function bookViewHtml({ book, fileName, view, query, embed, theme }) {
   const pages = Array.isArray(ex.window) ? ex.window : [];
   const cited = pages.find((p) => p.cited) || null;
   const dark = theme === 'dark';
-  const pagesHtml = pages.length
-    ? pages.map((p) => `<figure class="page${p.cited ? ' cited' : ''}" id="${p.cited ? 'cited-page' : `page-${p.page}`}" data-hit="${p.first_hit == null ? '' : p.first_hit}">
+  const at = cited ? cited.page : browse;
+  const found = at ? sectionAt(fileName, at, ex.heading) : null;
+  const section = found && found.section;
+  const sections = found ? (found.chapter.sections || []) : [];
+  if (found) ex.chapter = `${found.chapter.no ? `${found.chapter.no}. ` : ''}${found.chapter.title}`;
+  if (section && (browse || !ex.heading)) ex.heading = section.title;
+  const size = pages.find((p) => p.width && p.height) || { width: 960, height: 1360 };
+  // A page of the section that loads when the reader comes near it; its room is kept meanwhile.
+  const later = (n) => `<figure class="page" id="page-${n}">
+      <figcaption>Page ${escapeHtml(pageLabel(fileName, n))}</figcaption>
+      <img loading="lazy" alt="Page ${escapeHtml(pageLabel(fileName, n))}" src="/api/book-page.png?${escapeHtml(new URLSearchParams({ file: fileName, page: String(n), cited: String(at) }).toString())}" width="${size.width}" height="${size.height}" draggable="false">
+    </figure>`;
+  const between = (from, to) => { let html = ''; for (let n = from; n <= to; n += 1) html += later(n); return html; };
+  const linkTo = (s) => `/api/book-view?${escapeHtml(new URLSearchParams({ file: fileName, page: String(s.start), browse: '1', theme: dark ? 'dark' : 'light', ...(embed ? { embed: '1' } : {}) }).toString())}`;
+  const contents = sections.length > 1 ? `<details class="contents"><summary>Other sections of this chapter (${sections.length})</summary><ul>${sections.map((s) => {
+    const label = `<span>${escapeHtml(s.title)}</span><span class="pp">${escapeHtml(pageLabel(fileName, s.start))}</span>`;
+    return s === section ? `<li aria-current="true"><span class="row">${label}</span></li>` : `<li><a class="row" href="${linkTo(s)}">${label}</a></li>`;
+  }).join('')}</ul></details>` : '';
+  const before = found ? sections[found.index - 1] : null;
+  const after = found ? sections[found.index + 1] : null;
+  const sectionNav = before || after ? `<nav class="section-nav" aria-label="Sections of the chapter">${before ? `<a href="${linkTo(before)}">&lsaquo; ${escapeHtml(before.title)}</a>` : '<span></span>'}${after ? `<a class="next" href="${linkTo(after)}">${escapeHtml(after.title)} &rsaquo;</a>` : '<span></span>'}</nav>` : '';
+  const sectionPages = section ? `Whole section: pages ${escapeHtml(pageLabel(fileName, section.start))} to ${escapeHtml(pageLabel(fileName, section.end))}` : '';
+  const pagesHtml = browse && section
+    ? between(section.start, section.end)
+    : pages.length
+    ? (section ? between(section.start, pages[0].page - 1) : '') + pages.map((p) => `<figure class="page${p.cited ? ' cited' : ''}" id="${p.cited ? 'cited-page' : `page-${p.page}`}" data-hit="${p.first_hit == null ? '' : p.first_hit}">
       <figcaption>${p.cited ? '<span class="tag">Cited page</span>' : ''}Page ${escapeHtml(p.label)}</figcaption>
       <img alt="Page ${escapeHtml(p.label)}${p.cited ? ', with the cited words highlighted' : ''}" src="data:image/png;base64,${p.png}" width="${p.width}" height="${p.height}" draggable="false">
-    </figure>`).join('')
+    </figure>`).join('') + (section ? between(pages[pages.length - 1].page + 1, section.end) : '')
     : `<blockquote class="text">${escapeHtml(String(query || '').replace(/\s+/g, ' ').trim()) || 'The cited passage could not be shown.'}</blockquote>`;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}${cited ? ` — Page ${escapeHtml(cited.label)}` : ''} | CLA Online</title>
@@ -183,6 +220,18 @@ function bookViewHtml({ book, fileName, view, query, embed, theme }) {
   .page figcaption { font:700 11px/1 Inter, system-ui, sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin:2px 2px 10px; display:flex; gap:8px; align-items:center; }
   .page .tag { color:#fff; background:var(--accent); border-radius:4px; padding:3px 6px; letter-spacing:.06em; }
   .page img { display:block; width:100%; height:auto; border-radius:4px; background:#fff; user-select:none; -webkit-user-drag:none; pointer-events:none; ${dark ? 'filter:brightness(.92);' : ''} }
+  .jump .buttons { display:flex; gap:6px; flex-wrap:wrap; }
+  .contents { margin:10px 0; font:500 13px/1.45 Inter, system-ui, sans-serif; }
+  .contents summary { cursor:pointer; font-weight:600; color:var(--accent); }
+  .contents ul { list-style:none; margin:8px 0 0; padding:0; max-height:320px; overflow:auto; border:1px solid var(--line); border-radius:8px; }
+  .contents .row { display:flex; justify-content:space-between; gap:12px; padding:8px 10px; color:var(--ink); text-decoration:none; }
+  .contents li + li { border-top:1px solid var(--line); }
+  .contents a.row:hover { background:var(--card); }
+  .contents [aria-current] .row { font-weight:700; background:var(--card); }
+  .contents .pp { color:var(--muted); flex:0 0 auto; }
+  .section-nav { display:flex; justify-content:space-between; gap:12px; margin-top:20px; font:600 13px/1.4 Inter, system-ui, sans-serif; }
+  .section-nav a { max-width:48%; color:var(--accent); text-decoration:none; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .section-nav a.next { text-align:right; }
   .text { margin:14px 0 0; font-size:17px; line-height:1.7; }
   .note { color:var(--muted); font:500 12px/1.5 Inter, system-ui, sans-serif; margin-top:14px; }
   @media print { body { display:none; } }
@@ -197,14 +246,31 @@ function bookViewHtml({ book, fileName, view, query, embed, theme }) {
     ${ex.chapter ? `<div class="label">Chapter</div><div class="chapter">${escapeHtml(ex.chapter)}</div>` : ''}
     ${ex.heading ? `<div class="label">Heading</div><div class="heading">${escapeHtml(ex.heading)}</div>` : ''}
   </div>` : ''}
-  ${cited ? `<div class="jump"><span>Page ${escapeHtml(cited.label)}, with the page before and after it</span><button type="button" id="toCited">Go to the highlighted text</button></div>` : ''}
+  ${contents}
+  ${cited ? `<div class="jump"><span>${sectionPages || `Page ${escapeHtml(cited.label)}, with the page before and after it`}</span><span class="buttons">${section ? '<button type="button" id="toStart">From the beginning</button>' : ''}<button type="button" id="toCited">Go to the highlighted text</button></span></div>` : ''}
+  ${browse && section ? `<div class="jump"><span>${sectionPages}</span><button type="button" id="backToCited" hidden>&larr; Back to the cited passage</button></div>` : ''}
   ${pagesHtml}
-  <p class="note">${cited ? 'The words the answer relies on are highlighted on the cited page.' : 'Only the passage cited in the answer is shown.'}</p>
+  ${sectionNav}
+  ${browse ? '' : `<p class="note">${cited ? 'The words the answer relies on are highlighted on the cited page.' : 'Only the passage cited in the answer is shown.'}</p>`}
 </main>
 <script>
 (function () {
   var page = document.getElementById('cited-page');
+  var KEY = 'cla-cited-page';
+  try {
+    var back = document.getElementById('backToCited');
+    if (page) sessionStorage.setItem(KEY, location.pathname + location.search);
+    else if (back && sessionStorage.getItem(KEY)) {
+      back.hidden = false;
+      back.addEventListener('click', function () { location.href = sessionStorage.getItem(KEY); });
+    }
+  } catch (e) {}
   if (!page) return;
+  var start = document.getElementById('toStart');
+  if (start) start.addEventListener('click', function () {
+    var first = document.querySelector('.page');
+    window.scrollTo({ top: Math.max(0, first.getBoundingClientRect().top + window.pageYOffset - 56), behavior: 'smooth' });
+  });
   function go(smooth) {
     var img = page.querySelector('img');
     var hit = parseFloat(page.getAttribute('data-hit'));
@@ -213,7 +279,9 @@ function bookViewHtml({ book, fileName, view, query, embed, theme }) {
     window.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
   }
   go(false);
-  window.addEventListener('load', function () { go(false); });
+  var moved = false;
+  ['wheel', 'touchstart', 'keydown', 'mousedown'].forEach(function (name) { window.addEventListener(name, function () { moved = true; }, { passive: true, once: true }); });
+  window.addEventListener('load', function () { if (!moved) go(false); });
   var button = document.getElementById('toCited');
   if (button) button.addEventListener('click', function () { go(true); });
 })();
@@ -244,7 +312,7 @@ async function handleWorkspaceRoutes(req, res, pathname, { db = null, chatStore,
 
     if (pathname === '/api/workspace' && method === 'GET') {
       const [sessions, projects] = await Promise.all([chatStore.listSessions(), chatStore.listProjects()]);
-      sendJson(res, 200, { sessions, projects });
+      sendJson(res, 200, { sessions, projects, running: runningAsks() });
       return true;
     }
 
@@ -270,7 +338,7 @@ async function handleWorkspaceRoutes(req, res, pathname, { db = null, chatStore,
     if (m && method === 'GET') {
       const session = await chatStore.getSession(decodeURIComponent(m[1]));
       if (!session) { sendJson(res, 404, { error: 'Chat not found.' }); return true; }
-      sendJson(res, 200, { session: chatStore.sessionView(session), session_id: session.session_id, messages: (await chatStore.getMessages(session.session_id)).map(asShown) });
+      sendJson(res, 200, { session: chatStore.sessionView(session), session_id: session.session_id, messages: (await chatStore.getMessages(session.session_id)).map(asShown), running: runningAsks(session.session_id) });
       return true;
     }
 
@@ -412,6 +480,11 @@ async function handleWorkspaceRoutes(req, res, pathname, { db = null, chatStore,
           res.end('Too many book passages opened. Please try again later.');
           return true;
         }
+        if (params.get('browse') === '1' && sectionAt(fileName, page)) {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'SAMEORIGIN' });
+          res.end(bookViewHtml({ book, fileName, view: null, query: '', embed: params.get('embed') === '1', theme: params.get('theme'), browse: page }));
+          return true;
+        }
         // The words of the passage the answer relies on: the page then shows the paragraph(s)
         // holding them, with only those words highlighted.
         const claim = (params.get('claim') || '').slice(0, 4000);
@@ -440,7 +513,7 @@ async function handleWorkspaceRoutes(req, res, pathname, { db = null, chatStore,
       }
 
       const cited = Math.max(1, parseInt(params.get('cited') || params.get('page') || '1', 10) || 1);
-      const page = clampPage(params.get('page'), cited, total);
+      const page = clampPage(params.get('page'), cited, total, fileName);
       if (!allowBookPage(req, `${fileName}|${page}`)) {
         sendJson(res, 429, { error: 'Too many book pages requested. Please try again later.' });
         return true;
@@ -448,7 +521,7 @@ async function handleWorkspaceRoutes(req, res, pathname, { db = null, chatStore,
       const key = `${fileName}|${page}|${query}`;
       let rendered = imageCache.get(key);
       if (!rendered) {
-        rendered = await runPythonAction({ action: 'book_page', file_name: fileName, page, highlight: query, zoom: 2.0 }, { timeoutMs: 30000 });
+        rendered = await runPythonAction({ action: 'book_page', file_name: fileName, page, highlight: query, zoom: 1.6 }, { timeoutMs: 30000 });
         if (!rendered || rendered.error || !rendered.png) {
           sendJson(res, 404, { error: (rendered && rendered.error) || 'Page not available.' });
           return true;

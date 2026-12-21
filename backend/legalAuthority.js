@@ -37,8 +37,8 @@ const TIERS = {
     label: 'Commentary: editorial, not binding. Use only to explain the primary text, never as the source of a provision.',
   },
   procedure: {
-    rank: 6, bonus: 0, cap: 2, binding: false,
-    label: 'Procedure note: practical guidance, not a source of law.',
+    rank: 6, bonus: 0, cap: 3, binding: false,
+    label: 'CLA procedure note (the provisions a procedure runs under, and its draft resolutions): practical guidance, not a source of law.',
   },
   regulator_paper: {
     rank: 7, bonus: -0.04, cap: 2, binding: false,
@@ -490,11 +490,30 @@ function documentKeyOf(chunk) {
   return `${chunk.source_table}|${chunk.record_id}`;
 }
 
+// The kinds of explanatory source a question asks for in its own words: "commentary on section
+// 62", "process of declaring a dividend", "articles on ...". What was asked for reaches the
+// answer writer even when the reranker prefers the bare text of the Act.
+const ASKED_FOR = [
+  ['commentary', /\bcomment(?:ary|aries)\b|\bguide\s+notes?\b/i],
+  ['book', /\bcomment(?:ary|aries)\b|\bbooks?\b|\btreatises?\b/i],
+  ['procedure', /\b(?:procedures?|process(?:es)?|steps?|formalit(?:y|ies)|check-?list|draft\s+(?:board|special|ordinary)?\s*resolutions?|(?:board|special|ordinary)\s+resolution\s+(?:for|format|draft))\b|\bhow\s+(?:to|do|does|can|should)\b/i],
+  ['article', /\barticles?\s+(?:on|by|about|written|published)\b/i],
+  ['query', /\b(?:expert\s+quer(?:y|ies)|q\s*&\s*a)\b/i],
+];
+const ASKED_FOR_KEEP = 2;
+const ASKED_FOR_EXTRA_CAP = 2;
+const ASKED_FOR_MIN_SIMILARITY = 0.5;
+
+function kindsAskedFor(question) {
+  const text = String(question || '');
+  return new Set(ASKED_FOR.filter(([, re]) => re.test(text)).map(([kind]) => kind));
+}
+
 /**
  * Picks the passages the answer is written from.
  *
  * @param {Array}  ranked   output of rankByAuthority()
- * @param {Object} options  { usableBooks: Set<string>|null, relevanceIsCalibrated: boolean }
+ * @param {Object} options  { usableBooks: Set<string>|null, relevanceIsCalibrated: boolean, question: string }
  * @returns {{ context: Array, stats: Object }}
  */
 function selectContext(ranked, options = {}) {
@@ -554,14 +573,30 @@ function selectContext(ranked, options = {}) {
     }
   }
 
+  // The closest passages of a kind the question asks for are always among the candidates kept.
+  const asked = kindsAskedFor(options.question);
+  const guaranteed = new Set();
+  for (const kind of asked) {
+    [...eligible]
+      .filter((c) => c.authority_tier === kind && Math.max(Number(c.score) || 0, c.relevance) >= ASKED_FOR_MIN_SIMILARITY)
+      .sort((a, b) => (b.relevance - a.relevance) || ((Number(b.score) || 0) - (Number(a.score) || 0)))
+      .slice(0, ASKED_FOR_KEEP)
+      .forEach((c) => guaranteed.add(c));
+  }
+  if (guaranteed.size) {
+    relevant = [...relevant, ...[...guaranteed].filter((c) => !relevant.includes(c))];
+    stats.askedFor = [...asked];
+  }
+  const capOf = (tier) => TIERS[tier].cap + (asked.has(tier) ? ASKED_FOR_EXTRA_CAP : 0);
+
   const perTier = {};
   const perDocument = {};
   const kept = [];
-  for (const chunk of [...relevant].sort((a, b) => b.backend_relevance_score - a.backend_relevance_score)) {
+  for (const chunk of [...relevant].sort((a, b) => (Number(guaranteed.has(b)) - Number(guaranteed.has(a))) || b.backend_relevance_score - a.backend_relevance_score)) {
     if (kept.length >= MAX_CONTEXT_CHUNKS) break;
     const tier = chunk.authority_tier;
     const documentKey = documentKeyOf(chunk);
-    if ((perTier[tier] || 0) >= TIERS[tier].cap) continue;
+    if ((perTier[tier] || 0) >= capOf(tier)) continue;
     const documentCap = tier === 'legislation' ? MAX_CHUNKS_PER_INSTRUMENT : MAX_CHUNKS_PER_DOCUMENT;
     if ((perDocument[documentKey] || 0) >= documentCap) continue;
     perTier[tier] = (perTier[tier] || 0) + 1;
@@ -593,5 +628,6 @@ module.exports = {
   definedTermsAskedAbout,
   currencyOf,
   rankByAuthority,
+  kindsAskedFor,
   selectContext,
 };

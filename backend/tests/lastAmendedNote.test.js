@@ -1,30 +1,9 @@
-/** "Last amended" note (client, 19 Dec 2026): wording, two-year rule, latest date in the database. */
+// The client asked (21 Dec 2026) that nothing about up to when a text is amended be shown: neither
+// the note beside a source nor the wording in an answer.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { lastAmendedNote } = require('../amendmentNote');
-const { finalizeAnswer, stripAmendedTill } = require('../citations');
-
-const NOW = new Date('2026-12-19T06:00:00Z');
-const law = (last_amended, latest_amendments = [], extra = {}) => ({ source_table: 'Legislation', last_amended, latest_amendments, ...extra });
-
-test('the note states the last amendment, only when it is within two years', () => {
-  assert.equal(lastAmendedNote([law('2026-01-20')], NOW), 'Text as last amended on 20 January 2026');
-  assert.equal(lastAmendedNote([law('2024-12-19')], NOW), 'Text as last amended on 19 December 2024');
-  assert.equal(lastAmendedNote([law('2024-12-18')], NOW), null);
-  assert.equal(lastAmendedNote([law(null)], NOW), null);
-});
-
-test('the date is the latest amendment in the database, not only the one in the text', () => {
-  const later = [{ date: '2026-07-07', date_text: '1st July 2026' }, { date: '2025-02-01', date_text: '' }];
-  assert.equal(lastAmendedNote([law('2024-11-28', later)], NOW), 'Last amended on 1 July 2026');
-  assert.equal(lastAmendedNote([law(null, later)], NOW), 'Last amended on 1 July 2026');
-});
-
-test('no note when the amendments were not looked up, for a replaced law, or for other sources', () => {
-  assert.equal(lastAmendedNote([{ source_table: 'Legislation', last_amended: '2026-01-20' }], NOW), null);
-  assert.equal(lastAmendedNote([law('2026-01-20', [], { currency_status: 'superseded' })], NOW), null);
-  assert.equal(lastAmendedNote([{ source_table: 'Circular', last_amended: '2026-01-20', latest_amendments: [] }], NOW), null);
-});
+const { stripAmendedTill, finalizeAnswer } = require('../citations');
+const { presentAnswer } = require('../answerPresentation');
 
 test('"amended till" wording from real answers is removed, with nothing else', () => {
   const cases = [
@@ -53,9 +32,11 @@ test('statements about what an amendment did, or when, are kept', () => {
   ]) assert.equal(stripAmendedTill(kept), kept);
 });
 
-test('the note reaches the source list of an answer', () => {
-  const chunk = { embedding_id: 'Legislation|1|1', record_id: 1, doc_title: 'SEBI (Buy-Back of Securities) Regulations, 2018', chunk_text: 'Regulation 4. The maximum limit of any buy-back shall be twenty-five per cent of the paid-up capital and free reserves.', ...law('2024-11-28', [{ date_text: '1st July 2026' }]) };
+test('no source carries a "last amended" note, new or saved', () => {
+  const chunk = { embedding_id: 'Legislation|1|1', record_id: 1, source_table: 'Legislation', last_amended: '2026-01-20', doc_title: 'SEBI (Buy-Back of Securities) Regulations, 2018', chunk_text: 'Regulation 4. The maximum limit of any buy-back shall be twenty-five per cent of the paid-up capital and free reserves.' };
   const { answer, sources } = finalizeAnswer('## Summary\nThe maximum limit of any buy-back is twenty-five per cent of the paid-up capital and free reserves [1].\n\n## Analysis\nRegulation 4 fixes the maximum limit by reference to paid-up capital and free reserves [1]. The text is amended through 28 November 2024.', [chunk]);
-  assert.equal(sources[0].last_amended_note, 'Last amended on 1 July 2026');
+  assert.equal('last_amended_note' in sources[0], false);
   assert.doesNotMatch(answer, /amended through/);
+  const saved = presentAnswer('The limit is 25% [1].', [{ number: 1, title: 'Regulations', last_amended_note: 'Last amended on 1 July 2026' }]);
+  assert.equal('last_amended_note' in saved.sources[0], false);
 });

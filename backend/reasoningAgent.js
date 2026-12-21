@@ -33,7 +33,7 @@ const fs = require('fs');
 const path = require('path');
 const { settings } = require('./config');
 const { formatContextPassage } = require('./citations');
-const { tierKeyOf } = require('./legalAuthority');
+const { tierKeyOf, kindsAskedFor } = require('./legalAuthority');
 
 const TOOL_DB = 'Pinecone_Vector_Store_DB';
 const TOOL_BOOKS = 'Pinecone_Vector_Store_DB1';
@@ -74,7 +74,7 @@ const TOOLS = [
     name: TOOL_DB,
     description:
       'Primary legal database of CLAOnline: Acts, Rules, Regulations and Schedules (Legislation), '
-      + 'notifications, circulars and notices, case law, commentary, articles and expert Q&A. '
+      + 'notifications, circulars and notices, case law, commentary, procedure notes (with draft resolutions), articles and expert Q&A. '
       + 'Runs ONE search for one instrument or issue and returns the most similar passages, each numbered [Source N].',
     parameters: {
       type: 'object',
@@ -180,11 +180,15 @@ R1. Tools. ${TOOL_DB} is Tool 1 and ${TOOL_BOOKS} is Tool 2; ${TOOL_CATALOGUE} l
 
 R2. Passages. Every passage you receive, in the first message or from a tool, is labelled "[Source N]" with its type and title and, where known, an "Authority:" line (its weight) and a "Currency:" line (whether it is current law). Numbers are unique for the whole conversation. These numbered passages are the material retrieved in this conversation (A1). Use the Currency line in Step 6.
 
-R2A. Amendments. A Legislation passage is the consolidated text of the instrument; its Currency line says whether a later amendment has been notified, and that amendment's passages are then supplied. Apply it: state the provision as amended by it, cite the amendment's passage, and say what changed under "Conflicts, currency and what changed". Otherwise the text is the current law. Never write up to what date a text is amended ("as amended up to ...", "amended till ...", "text carries amendments through ...", "current through ..."), never say that later amendments were not checked or verified, and never tell the reader to check for them: the chat itself shows the date of the last amendment beside the source. Give the date of an amendment only where that amendment matters to the answer, or where the question asks when the law was last amended.
+R2A. Amendments. A Legislation passage is the consolidated text of the instrument; its Currency line says whether a later amendment has been notified, and that amendment's passages are then supplied. Apply it: state the provision as amended by it, cite the amendment's passage, and say what changed under "Conflicts, currency and what changed". Otherwise the text is the current law. Never write up to what date a text is amended ("as amended up to ...", "amended till ...", "text carries amendments through ...", "current through ..."), never say that later amendments were not checked or verified, and never tell the reader to check for them. Give the date of an amendment only where that amendment matters to the answer, or where the question asks when the law was last amended.
 
 R2B. Breadth of authority. The reader expects to see, besides the statute, the case law that interprets the provision, the circulars and notifications that apply it, and the commentary, procedure notes and articles that explain it. Where such a passage bears on the point, use it in the analysis and cite it (a judgment for how the provision is read, a circular for how it is applied, commentary or an article for practice), and search for it (Tool 1 with content_type Caselaws, Circular, Commentary, Procedure or Article) when the first pass has none on a point that should have it. Never take the wording, numbers or thresholds of a provision from secondary material.
 
-R3. Citing. End every sentence or list item that states law taken from a passage with that passage's number in square brackets, for example "... by special resolution [3]." Cite only the passage that states the point; where two do, write [3][7]. Never invent a number and never cite a passage you were not given. Cite pinpoint: name the provision itself in the sentence (section, sub-section, rule, regulation, paragraph) rather than the Act as a whole. Do NOT write a Sources section, a list of authorities or a bibliography: the chat shows the numbered sources, each with its pinpoint, under the answer, so any list in the answer only repeats them. A book is a publication by its author: refer to it as "Dr. K R Chandratre, <title>" (the passage header gives the author), never by its file name.
+R2C. Later treatment of cases. Step 5A applies to every case you rely on. A passage may carry a "Later treatment:" line: it says that the case, or a case the passage relies on, was overruled in whole or in part, and by which judgment. Follow it: search for the later judgment (Caselaws) and cite that, and never present the overruled point as the law. A passage without such a line has not been checked: search "[case name] overruled" yourself before the answer rests on it.
+
+R2D. The other chats of the project. When the first message holds "OTHER CHATS OF THIS PROJECT", they are earlier work on the same matter. Use them for the facts of the matter and to keep your answer consistent with what was said there; mention the other chat by its title where that helps the reader. They are never a source of law and have no number: state the law from the numbered passages, and if those show that an earlier answer was wrong or is out of date, say so.
+
+R3. Citing. End every sentence or list item that states law taken from a passage with that passage's number in square brackets, for example "... by special resolution [3]." Cite only the passage that states the point; where two do, write [3][7]. The brackets hold the number and nothing else: never write "[Regulation 3(5), Source 18]", "[Companies Act, 2013, s. 123(3)] [2]", "[Statute]" or any other bracketed reference or weight tag. Every sentence that relies on a passage carries its number, including the last sentence of a paragraph. Never invent a number and never cite a passage you were not given. Cite pinpoint: name the provision itself in the sentence (section, sub-section, rule, regulation, paragraph) rather than the Act as a whole. Do NOT write a Sources section, a list of authorities or a bibliography: the chat shows the numbered sources, each with its pinpoint, under the answer, so any list in the answer only repeats them. A book is a publication by its author: refer to it as "Dr. K R Chandratre, <title>" (the passage header gives the author), never by its file name.
 
 R4. Format (this replaces the order of items in Part C; the content of each item is unchanged). Do NOT write a "Position" line and do NOT write a "Route map": they add nothing to the analysis. Write, in this order:
   "## Summary": the short answer in one to three sentences; the first sentence answers the question directly with the key condition.
@@ -362,13 +366,37 @@ function onPointSources(openingPlaced) {
   return `ALSO ON POINT, BESIDES THE STATUTE (see R2B):\n${lines.join('\n')}\nRead each of these before you write. Where one confirms, explains or applies a point in your answer, or sets out a practical step, say what it adds and cite it at that sentence beside the primary law, for example "... by special resolution [1][10]." Leave out any that does not bear on the question, and never cite one for something it does not say.`;
 }
 
-function buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing, followUpType = null }) {
+// What to do with the kind of source the question names.
+const ASKED_FOR_GUIDANCE = {
+  commentary: 'The question asks for the COMMENTARY. Set out what the commentary and book passages explain (the purpose of the provision, how its parts work, the points and cases they discuss), citing them at each sentence, with the statute beside them for the text of the law. Do not answer from the statute alone. If the passages below hold only part of the commentary, search for the rest (Commentary, then the books).',
+  procedure: 'The question asks for a PROCEDURE. Give the steps in the order they are taken, as a numbered list: each step with what is done and by whom, the provision, the approval or resolution, the form and the time limit, citing the passage for each. Start from the CLA procedure notes below (they name the provisions the procedure runs under and hold the draft resolutions) and take the steps from the Act and Rules; search for the form, the time limit or the rule that a step still lacks (Procedure, Legislation, then the books).',
+};
+
+/** The first-pass passages of the kinds the question asks for, with how to use them. */
+function askedForSources(question, openingPlaced) {
+  const asked = kindsAskedFor(question);
+  const parts = [];
+  for (const [kind, guidance] of Object.entries(ASKED_FOR_GUIDANCE)) {
+    if (!asked.has(kind)) continue;
+    const kinds = kind === 'commentary' ? ['commentary', 'book'] : [kind];
+    const lines = openingPlaced
+      .filter(({ passage }) => kinds.includes(tierKeyOf(passage)))
+      .map(({ number, passage }) => `- [${number}] ${ON_POINT_KINDS[tierKeyOf(passage)]}: ${passage.doc_title || passage.law_title || 'Untitled'}`);
+    parts.push(`${guidance}${lines.length ? `\n${lines.join('\n')}` : ''}`);
+  }
+  return parts.join('\n\n');
+}
+
+function buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing, followUpType = null, projectContext = '' }) {
   const parts = [`QUESTION:\n${question}`];
   if (standaloneQuestion && standaloneQuestion.trim() !== String(question || '').trim()) {
     parts.push(`THE QUESTION READ WITH THE EARLIER CONVERSATION:\n${standaloneQuestion}`);
   }
   if (followUpType && FOLLOW_UP_GUIDANCE[followUpType]) {
     parts.push(`HOW TO ANSWER: ${FOLLOW_UP_GUIDANCE[followUpType]}`);
+  }
+  if (projectContext) {
+    parts.push(`OTHER CHATS OF THIS PROJECT (background only; see R2D):\n${projectContext}`);
   }
   const analysis = describeExpansion(expansion);
   if (analysis) {
@@ -382,6 +410,8 @@ function buildOpeningMessage({ question, standaloneQuestion, expansion, openingP
     : 'FIRST SEARCH PASS: no passages were found. Search with the tools before answering.');
   const onPoint = catalogueListing ? '' : onPointSources(openingPlaced);
   if (onPoint) parts.push(onPoint);
+  const askedFor = catalogueListing ? '' : askedForSources(standaloneQuestion || question, openingPlaced);
+  if (askedFor) parts.push(askedFor);
   if (attachmentContext) {
     parts.push(`ATTACHED DOCUMENT CONTEXT (the user's own material; see R6):\n${attachmentContext}`);
   }
@@ -417,6 +447,7 @@ function addUsage(total, usage = {}) {
  * @param {Object}   [input.expansion]         Output of expandLegalQuery().
  * @param {Array}    [input.initialPassages]   The first retrieval pass, in authority order.
  * @param {Array}    [input.history]           Earlier turns: [{ role, content }].
+ * @param {string}   [input.projectContext]    What the other chats of the project hold (background).
  * @param {string}   [input.attachmentContext] Text of documents the user attached.
  * @param {Function} input.search              async (requests[]) => results[][] (one list per request).
  * @param {Function} [input.generate]          async (request) => { content, toolCalls, outputItems, finishReason,
@@ -435,6 +466,7 @@ async function runReasoningAgent({
   initialPassages = [],
   history = [],
   followUpType = null,
+  projectContext = '',
   attachmentContext = '',
   catalogueListing = '',
   search,
@@ -471,7 +503,7 @@ async function runReasoningAgent({
   }
   input.push({
     role: 'user',
-    content: buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing, followUpType }),
+    content: buildOpeningMessage({ question, standaloneQuestion, expansion, openingPlaced, attachmentContext, catalogueListing, followUpType, projectContext }),
   });
 
   const trace = {

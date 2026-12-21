@@ -10,7 +10,8 @@
  * Everything here is pure (no network, no database) so it can be unit-tested.
  */
 
-const { lastAmendedNote } = require('./amendmentNote');
+const { plainMarkers, cleanReferences } = require('./answerPresentation');
+const { laterTreatmentOf } = require('./laterTreatment');
 
 // What the model writes when nothing on point was found. The reader never sees this sentence
 // as it is: noAnswer.js turns it into a reply that says what was searched and how to rephrase.
@@ -202,6 +203,9 @@ function documentKey(r) {
 // named one has to be among them.
 function pinpointFromSentences(chunks, markerPlan, answer) {
   const tallies = new Map();
+  // Sentences citing a chunk, by the one provision each names: a chunk that opens in section 140
+  // and also holds section 142 is cited for section 142 when that is what the sentences are about.
+  const votes = new Map();
   for (const marker of markerPlan) {
     const sentence = sentenceBefore(answer, marker.start);
     const refs = [...sentence.matchAll(/\b(section|regulation|rule|paragraph)s?\s+(\d{1,3}[A-Z]{0,3})\b/gi)];
@@ -209,9 +213,24 @@ function pinpointFromSentences(chunks, markerPlan, answer) {
     if (distinct.length !== 1) continue;
     for (const idx of marker.chunkIndices) {
       const r = chunks[idx];
+      if (r && isLegislation(r) && provisionOf(r)) {
+        if (!votes.has(idx)) votes.set(idx, []);
+        votes.get(idx).push(distinct[0]);
+      }
       if (!r || !isLegislation(r) || provisionOf(r)) continue;
       if (!tallies.has(idx)) tallies.set(idx, new Set());
       tallies.get(idx).add(distinct[0]);
+    }
+  }
+  for (const [idx, names] of votes) {
+    const current = provisionOf(chunks[idx]);
+    const provision = names.find((n) => names.filter((x) => x === n).length > names.length / 2);
+    if (!provision || current.toLowerCase().startsWith(provision.toLowerCase())) continue;
+    const [unit, number] = provision.split(' ');
+    if (names.includes(current) || current.split(' ')[0].replace(/s$/, '') !== unit) continue;
+    // Only when the chunk holds that provision's own heading ("142. Cognisance of offences").
+    if (new RegExp(`(?:^|[\\s\\[.;])${number}\\s*\\.\\s*(?:\\d{0,2}\\[|\\()?[A-Z\u201c"]`).test(chunkBody(chunks[idx]))) {
+      chunks[idx] = { ...chunks[idx], provision_ref: provision };
     }
   }
   for (const [idx, named] of tallies) {
@@ -302,6 +321,8 @@ function formatContextPassage(r, number) {
   if (r.defined_term) lines.push(`Statutory definition of: "${r.defined_term}"`);
   if (r.authority_label) lines.push(`Authority: ${r.authority_label}`);
   if (r.currency_note) lines.push(`Currency: ${r.currency_note}`);
+  const later = laterTreatmentOf(r);
+  if (later) lines.push(`Later treatment: ${later}`);
   lines.push(`Content: ${chunkBody(r)}`);
   return lines.join('\n');
 }
@@ -587,8 +608,8 @@ const META_SENTENCE_PATTERNS = [
 ];
 
 // "Text amended through 28 November 2024; amendments after that date have not been verified":
-// the reader takes it to mean that later amendments exist. The chat shows the date of the last
-// amendment with the source (amendmentNote.js), so these are removed wherever the model writes them.
+// the reader takes it to mean that later amendments exist. The chat shows
+// no such date (client, 21 Dec 2026), so these are removed wherever the model writes them.
 const MONTH_NAME = '(?:January|February|March|April|May|June|July|August|September|October|November|December)';
 const ANY_DATE = `(?:\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_NAME},?\\s+\\d{4}|${MONTH_NAME}\\s+(?:\\d{1,2},?\\s+)?\\d{4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}[-./]\\d{1,2}[-./]\\d{4}|\\d{4})`;
 const AMENDED_TILL = `(?:amended|current|updated|consolidated|amendments?(?:\\s+recorded)?)\\s+(?:up\\s*to|till|until|through)\\s+(?:and\\s+including\\s+)?${ANY_DATE}`;
@@ -767,7 +788,6 @@ function buildSource(group, number) {
     currency_note: lead.currency_note || null,
     instrument_year: lead.instrument_year || null,
     last_amended: lead.last_amended || null,
-    last_amended_note: isBook ? null : lastAmendedNote(group.chunks),
     author: lead.author || null,
     score: Number(group.relevance.toFixed(4)),
   };
@@ -781,9 +801,9 @@ function buildSource(group, number) {
  * @param {Object} [options]   { keepSourcesSection }: see normalizeAnswerStructure().
  * @returns {{answer: string, sources: Array, stats: Object}}
  */
-function finalizeAnswer(answerText, results = [], { keepSourcesSection = false } = {}) {
+function finalizeAnswer(answerText, results = [], { keepSourcesSection = false, checked = false } = {}) {
   const chunks = Array.isArray(results) ? [...results] : [];
-  let answer = normalizeAnswerStructure(String(answerText || ''), { keepSourcesSection });
+  let answer = normalizeAnswerStructure(plainMarkers(answerText), { keepSourcesSection });
 
   if (!answer.trim() || (isNoAnswer(answer) && answer.length < 400)) {
     return { answer: answer.trim() || NO_ANSWER_TEXT, sources: [], stats: { cited: 0, noAnswer: true } };
@@ -811,6 +831,9 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
       stats.markers += 1;
       const sentence = sentenceBefore(answer, match.index);
       verified = dropOffProvision(sentence, verifyMarker(sentence, cited, passageTokenList), chunks);
+      // The sentence-by-sentence check has read the passage and confirmed it (answerVerifier.js):
+      // few words in common is then no reason to leave the sentence without its number.
+      if (checked && !verified.length) verified = cited;
       const lost = cited.filter((idx) => !verified.includes(idx)).length;
       const gained = verified.filter((idx) => !cited.includes(idx)).length;
       stats.reattributed += gained;
@@ -875,13 +898,12 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false }
   }
   rebuilt += answer.slice(cursor);
 
-  answer = rebuilt
+  // Bracketed references and weight tags go; the source numbers stay (answerPresentation.js).
+  answer = cleanReferences(rebuilt)
     // "[1]– [2]" (a range written across markers) reads as two markers.
     .replace(/\](?:[ \t]*[–—-][ \t]*)\[(?=\d{1,2}\])/g, '][')
     // "[2] [1] [2]": one cluster, in order, each source once.
     .replace(/\[\d{1,2}\](?:[ \t]*\[\d{1,2}\])+/g, (run) => [...new Set(run.match(/\d{1,2}/g).map(Number))].sort((a, b) => a - b).map((n) => `[${n}]`).join(''))
-    // Weight tags from the research format ("[Notification]", "[Binding]") are not shown.
-    .replace(/[ \t]*\[(?:primary|binding|persuasive|secondary|notification|circular|commentary|book|article|case\s*law|legislation|statute|regulations?|rules?|expert\s+query|master\s+direction|press\s+release|authoritative|guidance)\b[^\]\d\n]{0,40}\](?!\()/gi, '')
     .replace(/[ \t]+([.,;:])/g, '$1')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\(\s*\)/g, '')

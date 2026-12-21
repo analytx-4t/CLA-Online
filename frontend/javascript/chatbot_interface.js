@@ -27,7 +27,7 @@
     app: $('app'), sidebar: $('sidebar'), sidebarToggle: $('sidebarToggle'), sidebarScrim: $('sidebarScrim'),
     newChat: $('newChatButton'), newChatTop: $('newChatTop'), brandHome: $('brandHome'), search: $('sessionSearchInput'),
     projectList: $('projectList'), newProject: $('newProjectBtn'), chatList: $('chatList'),
-    navbarChat: $('navbarChat'), chatTitleBtn: $('chatTitleBtn'), chatTitleText: $('chatTitleText'), themeToggle: $('themeToggle'),
+    navbarChat: $('navbarChat'), chatTitleBtn: $('chatTitleBtn'), chatTitleText: $('chatTitleText'), chatProject: $('chatProject'), themeToggle: $('themeToggle'),
     conversation: $('conversation'), thread: $('thread'), welcome: $('welcome'),
     composer: $('composer'), input: $('composerInput'), send: $('sendBtn'), examples: $('examples'),
     uploadBtn: $('uploadBtn'), fileUpload: $('fileUpload'), attachmentPreview: $('attachmentPreview'),
@@ -68,7 +68,10 @@
     projects: [],
     current: null,           // { session_id, title, project_id }
     messages: [],            // rendered messages of the open chat
-    busy: false,
+    runs: new Map(),         // questions being answered, by chat: { session, messages, pending, ... }
+    remoteRuns: new Set(),   // chats whose answer is being prepared, as the server reports them
+    ready: new Set(),        // chats whose answer arrived while the reader was elsewhere
+    drafts: new Map(),       // text typed but not sent, by chat
     searchQuery: '',
     searchResults: null,
     expandedProjects: new Set(JSON.parse(localStorage.getItem('cla-open-projects') || '[]')),
@@ -110,11 +113,19 @@
   }
 
   let toastTimer = null;
-  function toast(message) {
+  function toast(message, action) {
     el.toast.textContent = message;
+    if (action) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'toast-action';
+      button.textContent = action.text;
+      button.addEventListener('click', () => { el.toast.hidden = true; action.run(); });
+      el.toast.appendChild(button);
+    }
     el.toast.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.toast.hidden = true; }, 2400);
+    toastTimer = setTimeout(() => { el.toast.hidden = true; }, action ? 8000 : 2400);
   }
 
   function formatTime(iso) {
@@ -276,7 +287,14 @@
   // While an answer is being written: hide the raw passage markers and the parts the final
   // answer drops (Position line, Route map, Sources list).
   function cleanDraft(text) {
-    const lines = String(text || '').replace(/\[\s*Sources?\s*\d{1,2}(?:\s*(?:,|;|-|–|and)\s*(?:Sources?\s*)?\d{1,2})*\s*\]/gi, '').split('\n');
+    // Source numbers appear with the finished answer, where they match the Sources list; a
+    // bracketed reference ("[Regulation 3(5), Source 18]") is never shown, nor one still being written.
+    const lines = String(text || '')
+      .replace(/[ \t]*\[\s*(?:Sources?\s*)?\d{1,2}(?:\s*(?:,|;|-|–|and)\s*(?:Sources?\s*)?\d{1,2})*\s*\](?!\()/gi, '')
+      .replace(/[ \t]*\[[^\[\]\n]{0,240}?\bSources?\s*\d{1,2}[^\[\]\n]{0,40}\](?!\()/gi, '')
+      .replace(/[ \t]*\[(?=[^\[\]\n]*\d)[^\[\]\n]{0,240}\b(?:sections?|s\.|ss\.|regulations?|reg\.|rules?|r\.|paras?|clauses?|act|sources?)\b[^\[\]\n]{0,240}\](?=\s*(?:[.;,]|$))/gim, '')
+      .replace(/[ \t]*\[[^\]\n]*$/, '')
+      .split('\n');
     const kept = [];
     let skipping = false;
     for (const line of lines) {
@@ -327,7 +345,11 @@
       const data = await api('/api/workspace');
       state.sessions = data.sessions || [];
       state.projects = data.projects || [];
+      state.remoteRuns = new Set((data.running || []).map((r) => r.session_id));
+      // A chat whose first question was sent a moment ago may not be in the server's list yet.
+      state.runs.forEach((run) => listSession(run.session));
       renderSidebar();
+      watchRemoteRuns();
       if (state.current) {
         const fresh = state.sessions.find((s) => s.session_id === state.current.session_id);
         if (fresh) {
@@ -338,6 +360,20 @@
     } catch (error) {
       console.warn('Could not load chats', error);
     }
+  }
+
+  /** Puts a chat that has just been started at the top of the list. */
+  function listSession(session) {
+    if (state.sessions.some((s) => s.session_id === session.session_id)) return;
+    state.sessions.unshift({ session_id: session.session_id, title: session.title, project_id: session.project_id || null, last_message_at: new Date().toISOString() });
+  }
+
+  // An answer being prepared for a chat this page is not following (asked in another tab, or
+  // before a reload): look again soon, so its mark in the list goes when it is ready.
+  let remoteTimer = null;
+  function watchRemoteRuns() {
+    clearTimeout(remoteTimer);
+    if ([...state.remoteRuns].some((id) => !state.runs.has(id))) remoteTimer = setTimeout(loadWorkspace, 8000);
   }
 
   function dateGroup(iso) {
@@ -356,8 +392,12 @@
     if (state.renameId === session.session_id) {
       return `<div class="row active" data-id="${escapeHtml(session.session_id)}"><input class="row-rename" data-rename="${escapeHtml(session.session_id)}" value="${escapeHtml(session.title)}" maxlength="80" aria-label="Chat name"></div>`;
     }
-    return `<div class="row${active ? ' active' : ''}" role="listitem" data-id="${escapeHtml(session.session_id)}">
-      <button type="button" class="row-link" data-open="${escapeHtml(session.session_id)}" title="${escapeHtml(session.title)}${session.last_message_at ? ` · ${escapeHtml(formatTime(session.last_message_at))}` : ''}"><span class="row-text">${escapeHtml(session.title || 'New chat')}</span></button>
+    const id = session.session_id;
+    const mark = state.runs.has(id) || state.remoteRuns.has(id)
+      ? '<span class="row-run" role="img" aria-label="Preparing the answer" title="Preparing the answer"></span>'
+      : state.ready.has(id) ? '<span class="row-ready" role="img" aria-label="New answer" title="New answer"></span>' : '';
+    return `<div class="row${active ? ' active' : ''}${mark ? ' marked' : ''}" role="listitem" data-id="${escapeHtml(session.session_id)}">
+      <button type="button" class="row-link" data-open="${escapeHtml(session.session_id)}" title="${escapeHtml(session.title)}${session.last_message_at ? ` · ${escapeHtml(formatTime(session.last_message_at))}` : ''}"><span class="row-text">${escapeHtml(session.title || 'New chat')}</span>${mark}</button>
       <button type="button" class="row-more" data-chat-menu="${escapeHtml(session.session_id)}" aria-label="Options for ${escapeHtml(session.title)}">${ICONS.more}</button>
     </div>`;
   }
@@ -377,6 +417,7 @@
         ${open ? `<div class="project-chats">
           <div class="row"><button type="button" class="row-link" data-project-new="${escapeHtml(project.project_id)}">${ICONS.plus}<span class="row-text">New chat in this project</span></button></div>
           ${chats.map(chatRow).join('') || '<div class="project-empty">No chats yet</div>'}
+          <div class="project-note">Chats in this project share their context.</div>
         </div>` : ''}
       </div>`;
     }).join('') || '<div class="project-empty">Group related chats in a project.</div>';
@@ -456,7 +497,7 @@
   }
 
   el.newProject.addEventListener('click', async () => {
-    const name = await promptDialog({ title: 'New project', text: 'Projects keep related chats together.', placeholder: 'Project name', ok: 'Create project' });
+    const name = await promptDialog({ title: 'New project', text: 'Projects keep related chats together. A new chat in a project can use what the other chats in it have covered.', placeholder: 'Project name', ok: 'Create project' });
     if (!name) return;
     try {
       const { project } = await api('/api/projects', { method: 'POST', body: { name } });
@@ -602,6 +643,10 @@
     if (!ok) return;
     try {
       await api(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const run = state.runs.get(id);
+      if (run) { run.dropped = true; state.runs.delete(id); }
+      state.ready.delete(id);
+      state.drafts.delete(id);
       if (state.current && state.current.session_id === id) newChat();
       await loadWorkspace();
       toast('Chat deleted');
@@ -667,6 +712,9 @@
     const has = Boolean(state.current && state.messages.length);
     el.navbarChat.hidden = !has;
     el.chatTitleText.textContent = (state.current && state.current.title) || 'New chat';
+    const project = state.current && state.projects.find((p) => p.project_id === state.current.project_id);
+    el.chatProject.textContent = project ? project.name : '';
+    el.chatProject.hidden = !project;
     document.title = has ? `${el.chatTitleText.textContent} · CLA Online` : 'CLA Online · Corporate Law Adviser';
   }
   el.chatTitleBtn.addEventListener('click', (event) => {
@@ -679,8 +727,24 @@
     renderChatTitle();
   }
 
+  // Answers are prepared in the background: the reader can open another chat or start a new one
+  // meanwhile, ask there too, and come back. What was typed in a chat stays with it.
+  const draftKey = () => (state.current ? state.current.session_id : 'new');
+  function keepDraft() {
+    const text = el.input.value;
+    if (text.trim()) state.drafts.set(draftKey(), text); else state.drafts.delete(draftKey());
+  }
+  function restoreDraft() {
+    el.input.value = state.drafts.get(draftKey()) || '';
+    autosize();
+  }
+  const runHere = () => (state.current ? state.runs.get(state.current.session_id) : null) || null;
+  let openToken = 0;       // the last chat asked for wins when several are clicked quickly
+
   function newChat(projectId = null) {
-    if (state.busy) { toast('Please wait for the current answer to finish.'); return; }
+    keepDraft();
+    openToken += 1;
+    el.thread.classList.remove('loading');
     state.current = null;
     state.messages = [];
     state.pendingProjectId = projectId;
@@ -690,8 +754,7 @@
     renderQnav();
     history.replaceState(null, '', location.pathname);
     renderSidebar();
-    el.input.value = '';
-    autosize();
+    restoreDraft();
     el.input.placeholder = projectId
       ? `New chat in “${(state.projects.find((p) => p.project_id === projectId) || {}).name || 'project'}” — ask a question…`
       : 'Ask a corporate law question…';
@@ -702,17 +765,33 @@
   el.brandHome.addEventListener('click', (event) => { event.preventDefault(); newChat(); });
 
   async function openChat(id, { scroll = 'bottom' } = {}) {
-    if (state.busy) { toast('Please wait for the current answer to finish.'); return; }
+    const token = ++openToken;
+    keepDraft();
+    state.ready.delete(id);
+    let run = state.runs.get(id);
+    let data = null;
     try {
-      const data = await api(`/api/chat/sessions/${encodeURIComponent(id)}/messages`);
-      state.current = data.session || { session_id: id, title: 'Chat' };
-      state.messages = (data.messages || []).map(fromServer);
+      if (!run) {
+        // The click shows at once; the chat follows.
+        document.querySelectorAll('.sidebar .row[data-id]').forEach((row) => row.classList.toggle('active', row.dataset.id === id));
+        el.thread.classList.add('loading');
+        data = await api(`/api/chat/sessions/${encodeURIComponent(id)}/messages`);
+        if (token !== openToken) return;
+        run = state.runs.get(id);
+      }
+      state.current = run ? run.session : (data.session || { session_id: id, title: 'Chat' });
+      state.messages = run ? run.messages : (data.messages || []).map(fromServer);
       state.pendingProjectId = null;
+      el.input.placeholder = 'Ask a corporate law question…';
       closePanel();
       renderThread();
+      el.thread.classList.remove('loading');
       setHasChat(state.messages.length > 0);
       history.replaceState(null, '', `#c=${encodeURIComponent(id)}`);
       renderSidebar();
+      restoreDraft();
+      // An answer still being prepared (asked before a reload, or on another device).
+      if (!run && data.running && data.running.length) followRun(data.running[data.running.length - 1]);
       // Opening a chat lands on its latest answer at once, not by scrolling through the whole chat.
       if (scroll === 'bottom') requestAnimationFrame(() => {
         el.conversation.style.scrollBehavior = 'auto';
@@ -721,6 +800,9 @@
         updateQnavActive();
       });
     } catch (error) {
+      if (token !== openToken) return;
+      el.thread.classList.remove('loading');
+      renderSidebar();
       toast(error.status === 404 ? 'That chat no longer exists.' : 'Could not open the chat.');
       if (error.status === 404) newChat();
     }
@@ -802,7 +884,6 @@
     } else {
       if (s.type_label) parts.push(s.type_label);
       if (s.doc_date && formatDate(s.doc_date)) parts.push(formatDate(s.doc_date));
-      if (s.last_amended_note) parts.push(s.last_amended_note);
     }
     return parts.join(' · ');
   }
@@ -839,16 +920,16 @@
     }
     const sources = m.sources || [];
     const suggestions = (m.suggestions || []).filter((q) => typeof q === 'string' && q.trim()).map(toUserVoice).filter(Boolean).slice(0, 3);
-    const sourcesHtml = sources.length ? `<div class="sources${sources.length <= 4 ? ' open' : ''}">
-        <button type="button" class="sources-toggle" data-act="toggle-sources">${ICONS.chevron}<span>${sources.length} source${sources.length === 1 ? '' : 's'}</span></button>
+    const sourcesHtml = sources.length ? `<div class="sources open">
+        <button type="button" class="sources-toggle" data-act="toggle-sources">${ICONS.chevron}<span>Sources (${sources.length})</span></button>
         <ol class="source-list">${sources.map((s) => `<li><button type="button" class="source-item" data-source="${s.number}">
           <span class="source-num">${s.number}</span>
           <span class="source-text"><span class="source-title">${escapeHtml(s.title)}</span><span class="source-meta">${escapeHtml(sourceMeta(s))}</span></span>
-        </button></li>`).join('')}</ol>
+        </button><button type="button" class="back-to-text" data-act="back-to-text" data-n="${s.number}">Back to the text</button></li>`).join('')}</ol>
       </div>` : '';
     const followHtml = suggestions.length && !m.noAnswer ? `<div class="followups"><div class="followups-label">Related questions</div>${suggestions.map((q) => `<button type="button" class="followup" data-ask="${escapeHtml(q)}">${ICONS.arrow}<span>${escapeHtml(q)}</span></button>`).join('')}</div>` : '';
     return `<div class="msg msg-assistant" data-index="${index}">
-      <div class="answer${m.noAnswer ? ' no-answer' : ''}${m.justArrived ? ' swap' : ''}">${renderMarkdown(m.content)}</div>
+      <div class="answer${m.noAnswer ? ' no-answer' : ''}${m.justArrived ? ' swap' : ''}">${nameCitations(renderMarkdown(m.content), sources)}</div>
       ${sourcesHtml}
       ${followHtml}
       <div class="msg-tools">
@@ -861,6 +942,45 @@
         <span class="msg-time">${escapeHtml(formatTime(m.created_at))}</span>
       </div>
     </div>`;
+  }
+
+  /** Each source number in the text says, on hover, which entry of the Sources list it leads to. */
+  function nameCitations(html, sources) {
+    const titles = new Map(sources.map((s) => [String(s.number), s.title]));
+    return html.replace(/data-n="(\d{1,2})" aria-label="[^"]*"/g, (all, n) => (titles.has(n)
+      ? `data-n="${n}" aria-label="Source ${n}: ${escapeHtml(titles.get(n))}" title="${escapeHtml(titles.get(n))}"` : all));
+  }
+
+  /**
+   * A click on a source number goes to the entry with the same number in the Sources list. The
+   * sentence it was clicked from is remembered: opening the entry highlights what that sentence
+   * rests on, and "Back to the text" returns to it.
+   */
+  function goToSource(index, number, cite) {
+    const msgNode = el.thread.querySelector(`.msg[data-index="${index}"]`);
+    const item = msgNode && msgNode.querySelector(`.source-item[data-source="${number}"]`);
+    if (!item) return;
+    state.citedFrom = { index, number, claim: claimFor(cite), cite };
+    msgNode.querySelector('.sources').classList.add('open');
+    el.thread.querySelectorAll('.source-list li.from-text').forEach((li) => li.classList.remove('from-text'));
+    const li = item.closest('li');
+    void li.offsetWidth; // restart the highlight
+    li.classList.add('from-text');
+    li.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    item.focus({ preventScroll: true });
+    // The panel already open beside the answer follows the number.
+    if (!el.panel.hidden) openPanel(index, number, state.citedFrom.claim, item);
+  }
+  function backToText() {
+    const from = state.citedFrom;
+    if (!from || !document.body.contains(from.cite)) return;
+    from.cite.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    from.cite.focus({ preventScroll: true });
+    from.cite.classList.remove('flash');
+    void from.cite.offsetWidth;
+    from.cite.classList.add('flash');
+    from.cite.closest('.msg').querySelectorAll('.from-text').forEach((li) => li.classList.remove('from-text'));
+    state.citedFrom = null;
   }
 
   function updateMessage(index) {
@@ -889,13 +1009,19 @@
 
     if (target.classList.contains('cite')) {
       const number = Number(target.dataset.n);
-      if (m && m.sources && m.sources.some((s) => s.number === number)) openPanel(index, number, claimFor(target), target);
+      if (m && m.sources && m.sources.some((s) => s.number === number)) goToSource(index, number, target);
       return;
     }
-    if (target.dataset.source) { openPanel(index, Number(target.dataset.source), '', target); return; }
+    if (target.dataset.source) {
+      const number = Number(target.dataset.source);
+      const from = state.citedFrom;
+      openPanel(index, number, from && from.index === index && from.number === number ? from.claim : '', target);
+      return;
+    }
     if (target.dataset.ask) { fillInput(target.dataset.ask); return; }
     const act = target.dataset.act;
     if (!act || !m) return;
+    if (act === 'back-to-text') { backToText(); return; }
     if (act === 'toggle-sources') { target.closest('.sources').classList.toggle('open'); return; }
     if (act === 'copy') { copyText(plainAnswer(m), 'Answer copied'); flashCheck(target); return; }
     if (act === 'copy-q') { copyText(m.content, 'Question copied'); return; }
@@ -1056,7 +1182,7 @@
   });
 
   function startEdit(index) {
-    if (state.busy) return;
+    if (runHere()) { toast('Please wait for the answer in this chat.'); return; }
     const m = state.messages[index];
     const node = el.thread.querySelector(`.msg[data-index="${index}"]`);
     if (!node) return;
@@ -1083,6 +1209,7 @@
   // Edit & resend / regenerate: everything from the question on is replaced.
   async function resendFrom(userIndex, question) {
     const m = state.messages[userIndex];
+    const chat = state.messages;
     if (state.current && m && m.id) {
       try {
         await api(`/api/chat/sessions/${encodeURIComponent(state.current.session_id)}/truncate`, { method: 'POST', body: { message_id: m.id } });
@@ -1090,6 +1217,7 @@
         if (error.status !== 404) { toast('Could not update the chat.'); return; }
       }
     }
+    if (state.messages !== chat) return; // another chat was opened meanwhile
     state.messages = state.messages.slice(0, userIndex);
     renderThread();
     closePanel();
@@ -1097,7 +1225,7 @@
   }
 
   function regenerate(index) {
-    if (state.busy) return;
+    if (runHere()) { toast('Please wait for the answer in this chat.'); return; }
     let userIndex = index - 1;
     while (userIndex >= 0 && state.messages[userIndex].role !== 'user') userIndex -= 1;
     if (userIndex < 0) return;
@@ -1111,7 +1239,9 @@
   function autosize() {
     el.input.style.height = 'auto';
     el.input.style.height = `${Math.min(el.input.scrollHeight, 240)}px`;
-    el.send.disabled = state.busy || !el.input.value.trim();
+    const waiting = Boolean(runHere());
+    el.send.disabled = waiting || !el.input.value.trim();
+    el.send.title = waiting ? 'The answer in this chat is being prepared. You can ask in another chat meanwhile.' : 'Send';
   }
   el.input.addEventListener('input', autosize);
   el.input.addEventListener('keydown', (event) => {
@@ -1123,8 +1253,11 @@
   el.composer.addEventListener('submit', (event) => {
     event.preventDefault();
     const question = el.input.value.trim();
-    if (!question || state.busy) return;
+    if (!question) return;
+    if (runHere()) { toast('The answer in this chat is still being prepared. You can ask in another chat meanwhile.'); return; }
+    if (state.runs.size >= MAX_RUNS) { toast(`${MAX_RUNS} answers are being prepared. Please wait for one of them.`); return; }
     el.input.value = '';
+    state.drafts.delete(draftKey());
     autosize();
     ask(question);
   });
@@ -1154,10 +1287,75 @@
     completed: 'Finishing up',
   };
 
-  async function ask(question) {
-    if (state.busy) return;
-    state.busy = true;
+  const MAX_RUNS = 5;
+
+  /** The answer being prepared in a chat, from the moment the question is sent. */
+  function startRun(session, messages, pending) {
+    const run = { session, messages, pending, dropped: false };
+    state.runs.set(session.session_id, run);
+    listSession(session);
     autosize();
+    renderSidebar();
+    return run;
+  }
+  const showing = (run) => state.messages === run.messages;
+
+  /** The answer has arrived (or failed): in the open chat it is shown, elsewhere it is announced. */
+  function finishRun(run, message) {
+    const id = run.session.session_id;
+    const index = run.messages.indexOf(run.pending);
+    if (index >= 0) run.messages[index] = message;
+    state.remoteRuns.delete(id);
+    if (state.runs.get(id) === run) state.runs.delete(id);
+    if (run.dropped) return;
+    if (showing(run)) {
+      if (index > 0) updateMessage(index - 1);
+      updateMessage(index);
+      message.justArrived = false;
+      autosize();
+      scrollToBottom(false);
+    } else {
+      message.justArrived = false;
+      state.ready.add(id);
+      const listed = state.sessions.find((s) => s.session_id === id);
+      const title = (listed && listed.title) || run.session.title || 'your question';
+      toast(message.error ? `The answer in “${title}” could not be completed.` : `Answer ready: ${title}`, { text: 'Open', run: () => openChat(id) });
+    }
+    renderSidebar();
+    loadWorkspace();
+  }
+
+  const failedMessage = () => ({ role: 'assistant', error: true, content: 'Sorry, something went wrong while researching this question. Please try again.' });
+  function answerMessage(body) {
+    return {
+      id: body.message_id || null,
+      role: 'assistant',
+      content: stripNoAnswerLead(body.answer),
+      sources: body.sources || [],
+      suggestions: body.follow_up_questions || body.suggestions || [],
+      noAnswer: body.no_answer || null,
+      created_at: new Date().toISOString(),
+      justArrived: true,
+    };
+  }
+
+  /** Follows an answer this page did not ask for itself (after a reload, or from another device). */
+  async function followRun(remote) {
+    const session = state.current;
+    const messages = state.messages;
+    if (!session || session.session_id !== remote.session_id || state.runs.has(session.session_id)) return;
+    if (!messages.length || messages[messages.length - 1].role !== 'user') return;
+    const pending = { role: 'assistant', pending: true, status: 'Preparing the answer…', stage: 2, draft: '', notes: [], noteAt: -1 };
+    messages.push(pending);
+    const run = startRun(session, messages, pending);
+    updateMessage(messages.length - 1);
+    scrollToBottom(true);
+    const body = await waitForSavedAnswer(session.session_id, messages[messages.length - 2].id, remote.request_id, run);
+    finishRun(run, body ? answerMessage(body) : failedMessage());
+  }
+
+  async function ask(question) {
+    if (runHere()) return;
 
     if (!state.current) {
       state.current = { session_id: `c-${uuid()}`, title: question.length > 60 ? `${question.slice(0, 57)}…` : question, project_id: state.pendingProjectId };
@@ -1166,9 +1364,11 @@
     const session = state.current;
     const userMsg = { role: 'user', content: question, created_at: new Date().toISOString() };
     const pending = { role: 'assistant', pending: true, status: STAGE_TEXT.queued, stage: 0, draft: '', notes: [], noteAt: -1 };
-    state.messages.push(userMsg, pending);
-    const userIndex = state.messages.length - 2;
-    const index = state.messages.length - 1;
+    const messages = state.messages;
+    messages.push(userMsg, pending);
+    const userIndex = messages.length - 2;
+    const index = messages.length - 1;
+    const run = startRun(session, messages, pending);
     setHasChat(true);
     updateMessage(userIndex);
     updateMessage(index);
@@ -1180,7 +1380,7 @@
     let draftFrame = 0;
     const renderDraft = () => {
       draftFrame = 0;
-      if (state.messages[index] !== pending) return;
+      if (!showing(run) || messages[index] !== pending) return;
       updateMessage(index);
       scrollToBottom(false);
     };
@@ -1188,6 +1388,7 @@
     // of the Companies Act 2013…"), moving on every few seconds as the research reads more.
     const showStatus = (text) => {
       pending.status = text;
+      if (!showing(run)) return;
       const node = el.thread.querySelector(`.msg[data-index="${index}"] .status-text`);
       if (node && node.textContent !== text) {
         node.textContent = text;
@@ -1205,7 +1406,7 @@
       const note = String(pending.notes[pending.noteAt] || '').trim();
       showStatus(/[…”"]$/.test(note) ? note : `${note.replace(/\.+$/, '')}…`);
     };
-    const ticker = setInterval(() => { if (state.messages[index] === pending) nextNote(); }, 2600);
+    const ticker = setInterval(() => { if (messages[index] === pending) nextNote(); }, 2600);
 
     try {
       const res = await fetch(`${API}/api/ask`, {
@@ -1249,10 +1450,7 @@
             try { payload = JSON.parse(data); } catch (_) { continue; }
             if (event === 'meta') {
               if (payload.user_message) { userMsg.id = payload.user_message.message_id; userMsg.created_at = payload.user_message.created_at; }
-              if (!state.sessions.some((s) => s.session_id === session.session_id)) {
-                state.sessions.unshift({ session_id: session.session_id, title: session.title, project_id: session.project_id || null, last_message_at: new Date().toISOString() });
-                renderSidebar();
-              }
+              if (!run.dropped) { listSession(session); renderSidebar(); }
             } else if (event === 'progress') {
               pending.stage = Math.max(pending.stage, Math.min(4, Number(payload.stageIndex) || 0));
               const fresh = (Array.isArray(payload.notes) ? payload.notes : []).filter((n) => typeof n === 'string' && n && !pending.notes.includes(n));
@@ -1292,37 +1490,18 @@
     if (!finalBody && !streamError) streamError = new Error('The connection was interrupted.');
     if (!finalBody && streamError && streamError.message !== 'The answer could not be completed.') {
       pending.status = 'Still working — reconnecting…';
-      updateMessage(index);
-      finalBody = await waitForSavedAnswer(session.session_id, userMsg.id, requestId);
+      if (showing(run)) updateMessage(index);
+      finalBody = await waitForSavedAnswer(session.session_id, userMsg.id, requestId, run);
     }
 
-    if (finalBody && typeof finalBody.answer === 'string') {
-      state.messages[index] = {
-        id: finalBody.message_id || null,
-        role: 'assistant',
-        content: stripNoAnswerLead(finalBody.answer),
-        sources: finalBody.sources || [],
-        suggestions: finalBody.follow_up_questions || finalBody.suggestions || [],
-        noAnswer: finalBody.no_answer || null,
-        created_at: new Date().toISOString(),
-        justArrived: true,
-      };
-      if (finalBody.user_message_id) userMsg.id = finalBody.user_message_id;
-    } else {
-      state.messages[index] = { role: 'assistant', error: true, content: 'Sorry, something went wrong while researching this question. Please try again.' };
-    }
-    updateMessage(userIndex);
-    updateMessage(index);
-    state.messages[index].justArrived = false;
-    state.busy = false;
-    autosize();
-    scrollToBottom(false);
-    loadWorkspace();
+    const answered = finalBody && typeof finalBody.answer === 'string';
+    if (answered && finalBody.user_message_id) userMsg.id = finalBody.user_message_id;
+    finishRun(run, answered ? answerMessage(finalBody) : failedMessage());
   }
 
-  async function waitForSavedAnswer(sessionId, userMessageId, requestId) {
+  async function waitForSavedAnswer(sessionId, userMessageId, requestId, run) {
     const deadline = Date.now() + 4 * 60 * 1000;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !(run && run.dropped)) {
       await new Promise((r) => setTimeout(r, 5000));
       try {
         const data = await api(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`);
@@ -1348,6 +1527,8 @@
     if (!title) return;
     const s = state.sessions.find((x) => x.session_id === sessionId);
     if (s) s.title = title;
+    const run = state.runs.get(sessionId);
+    if (run) run.session.title = title;
     if (state.current && state.current.session_id === sessionId) state.current.title = title;
     renderSidebar();
     renderChatTitle();
@@ -1426,14 +1607,7 @@
       msgNode.querySelectorAll(`.cite[data-n="${number}"], .source-item[data-source="${number}"]`).forEach((b) => b.classList.add('active'));
     }
     el.panelNum.textContent = String(number);
-    const note = !source.is_book && source.last_amended_note;
     el.panelType.textContent = source.is_book ? `Book${source.page_label || source.page_number ? ` · p. ${source.page_label || source.page_number}` : ''}` : (source.type_label || 'Source');
-    if (note) {
-      const span = document.createElement('span');
-      span.className = 'source-panel-note';
-      span.textContent = ` · ${note}`;
-      el.panelType.appendChild(span);
-    }
     el.panelTitle.textContent = source.title || 'Source';
     el.panelClaim.hidden = !claim;
     el.panelClaim.innerHTML = claim ? `<b>Cited for</b>${escapeHtml(claim)}` : '';
@@ -1652,8 +1826,8 @@
   });
 
   // Other people's chats appear without a reload.
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && !state.busy) loadWorkspace(); });
-  setInterval(() => { if (!document.hidden && !state.busy) loadWorkspace(); }, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadWorkspace(); });
+  setInterval(() => { if (!document.hidden) loadWorkspace(); }, 60000);
 
   async function start() {
     try {
