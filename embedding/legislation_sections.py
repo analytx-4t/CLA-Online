@@ -112,7 +112,7 @@ def _heading_patterns(file_name):
         # a dash, "(1)" or the first sentence.
         patterns.append((re.compile(
             r"(?P<lead>^|\n|[.;:\]]\s*|(?P<num>\d[A-Z]{0,3}\.)\s*|[A-Z]{2,}\s+)\s*(?:\d{0,3}\[)?\s*(?P<h>" + body
-            + r")\s*(?P<end>[.:]\s*(?:-|\(1\)|\[|\(a\)|[A-Z])|-|(?:\d{0,3}\[)?\(1\)|$)", re.IGNORECASE), number, short))
+            + r")\s*(?P<end>[.:]\s*(?:-|\(1\)|\[|\(a\)|[A-Z])|-|(?:\d{0,3}\[)?\(1\)|[.:]?\s*$)", re.IGNORECASE), number, short))
     numbers = {number for number, _ in load_sections().get(key, [])}
     _patterns[key] = (patterns, numbers)
     return _patterns[key]
@@ -130,12 +130,27 @@ def _is_heading(match, short):
     return bool(match.group("num")) or lead in ("", "\n") or bool(re.search(r"-|\(1\)|\(a\)", end))
 
 
-NUMBERED_RE = re.compile(r"(?:^|\n|[.;:\]]\s)\s*(?:\d{0,3}\[)?(\d{1,3}[A-Z]{0,3})\.\s{0,3}(?:\d{0,3}\[)?\s*[A-Z][a-z]")
+NUMBERED_RE = re.compile(r"(?:^|\n|[.;:\]]\s)\s*(?:\d{0,3}\[)*(\d{1,3}[A-Z]{0,3})\.\s{0,3}(?:\d{0,3}\[)?\s*[A-Z][a-z]")
 
 
 # "6[142A. Validation for transfer ...": a section inserted by an amendment. The heading list,
 # made from the table of contents, does not always have it.
 INSERTED_RE = re.compile(r"(?<!\w)\d{1,3}\[\s*(\d{1,3})([A-Z]{0,3})\.\s{0,3}[A-Z][a-z]")
+
+
+# A chunk often ends with the heading of the next provision: "... corporate.] 1[19[185. Loans to
+# directors, etc." or, with a footnote mark run into the number, "1448. Punishment for ...".
+LAST_HEADING_RE = re.compile(r"(?:^|\n|[.;:\]]\s?)\s*(?:\d{0,3}\[)*(\d{1,4}[A-Z]{0,3})\.\s{0,3}(?:\d{0,3}\[)*(?P<h>[A-Z][^\n]{3,200})$")
+
+
+def _stems(text):
+    return [w[:4] for w in re.findall(r"[a-z]+", _fold(text).lower()) if len(w) > 2]
+
+
+def _same_heading(printed, listed):
+    """The listing's wording differs a little from the print ("Loan to directors")."""
+    a, b = _stems(printed), _stems(listed)
+    return bool(a and b) and len(set(a) & set(b)) >= 0.6 * len(set(b))
 
 
 def openings(body, file_name):
@@ -157,6 +172,13 @@ def openings(body, file_name):
         following = re.findall(r"\w+", text[match.end(1):match.end(1) + 80].lower())[:2]
         if any(h and following[:len(h)] == h for h in heads.get(number, [])):
             found.setdefault(match.start(), number)
+    listed = load_sections().get(str(file_name or "").strip().lower(), [])
+    last = LAST_HEADING_RE.search(text.rstrip())
+    if last:
+        for number in (last.group(1), last.group(1)[1:], last.group(1)[2:]):
+            if any(n == number and _same_heading(last.group("h"), heading) for n, heading in listed):
+                found.setdefault(last.start(1), number)
+                break
     for match in INSERTED_RE.finditer(text):
         base, letters = match.group(1), match.group(2)
         # It has to follow a section of this Act: "142A" after 142, "143" after 142.
@@ -192,7 +214,7 @@ def _save_cache():
 
 def _signature(body):
     # The prefix is the version of the lookup: a placement by an older one is made again.
-    return "2|" + re.sub(r"\s+", " ", str(body or ""))[:80]
+    return "3|" + re.sub(r"\s+", " ", str(body or ""))[:80]
 
 
 def _neighbours(index, record_id, positions):
@@ -265,7 +287,11 @@ def provisions_for(items, index=None):
                         continue
                     found = openings(body, item.get("file_name"))
                     if found:
-                        item["_start"] = found[-1][1]
+                        # A listing with one or two headings of a long instrument cannot tell
+                        # where the chunks after them belong.
+                        listed = load_sections().get(str(item.get("file_name") or "").strip().lower(), [])
+                        if len({n for n, _ in listed}) >= 3:
+                            item["_start"] = found[-1][1]
                         break
 
     for item in pending:

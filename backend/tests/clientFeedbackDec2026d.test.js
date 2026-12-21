@@ -163,3 +163,16 @@ test('a sentence that relies on the CLA procedure note keeps its number beside t
     assert.match(out, /\[Source 1\]\[Source 2\]/);
   }
 });
+
+test('the other chats of a project come with a short summary of each answer', () => {
+  const { projectBlock } = require('../contextualizer');
+  const project = { name: 'A', questions: [{ chat: 'Loan', question: 'May it lend?', gist: 'No, section 185 bars it.' }], exchanges: [] };
+  assert.match(projectBlock(project, { gistChars: 320 }), /Answered in short: No, section 185 bars it\./);
+  assert.doesNotMatch(projectBlock(project), /Answered in short/);
+});
+
+test('a list item inside a rule is not taken for a rule of that number', () => {
+  const r = { source_table: 'Legislation', record_id: 5, doc_title: 'CSR Policy Rules, 2014', chunk_text: '2.Any surplus arising out of the CSR activities shall not form part of the business profit of the company', provision_start: '7', provision_inside: [] };
+  const { sources } = finalizeAnswer('## Summary\nSurplus arising out of CSR activities does not form part of the business profit of the company [Source 1].', [r]);
+  assert.match(sources[0].title, /Rule 7$/);
+});

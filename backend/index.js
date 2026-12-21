@@ -2027,7 +2027,7 @@ async function startServer() {
                 catalogueListing: catalogue ? catalogue.listing : '',
                 onTextDelta: typeof req.onAnswerDelta === 'function' ? req.onAnswerDelta : null,
                 history: chatSessionHistory,
-                projectContext: projectBlock(payload.project_context, { answerChars: 1500 }),
+                projectContext: projectBlock(payload.project_context, { answerChars: 1500, gistChars: 320 }),
                 followUpType: contextualResult.isFollowUp ? (contextualResult.followUpType || 'follow_up') : null,
                 attachmentContext,
                 requestContext: req.requestContext,

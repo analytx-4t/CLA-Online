@@ -140,7 +140,12 @@ function provisionOf(r) {
   const unit = provisionUnit(r.doc_title || r.law_title);
   const body = collapseWhitespace(chunkBody(r)).slice(0, 200);
   const opening = body.match(/^(?:\[?\s*)?(\d{1,3}[A-Z]{0,3})\s*\.\s*(?:\[|\(|[A-Z“"])/);
-  if (opening) return `${unit} ${opening[1]}`;
+  if (opening) {
+    // "2.Any surplus arising ..." inside rule 7 is an item of a list, not rule 2: provisions
+    // run upwards, so a number below the provision the chunk lies in opens nothing.
+    const within = parseInt(r.provision_start, 10);
+    if (!(within > parseInt(opening[1], 10))) return `${unit} ${opening[1]}`;
+  }
   // Recovered from the provision's heading (legislation_sections.py): the chunk lies wholly
   // inside one provision. One that runs into the next is settled by the answer's wording.
   if (r.provision_start && !(r.provision_inside || []).length) return `${unit} ${r.provision_start}`;
@@ -164,7 +169,7 @@ function chunksNeedingProvision(answerText, results = []) {
   while ((match = MARKER_RUN_RE.exec(String(answerText || ''))) !== null) {
     for (const n of numbersInMarkerRun(match[0])) cited.add(n - 1);
   }
-  return [...cited].map((idx) => results[idx]).filter((r) => r && isLegislation(r) && !provisionOf(r) && !r.provision_start)
+  return [...cited].map((idx) => results[idx]).filter((r) => r && isLegislation(r) && !r.provision_ref && !r.pinpoint_provision && !r.provision_start)
     .map((r) => ({
       id: r.embedding_id || r.id,
       record_id: r.record_id,

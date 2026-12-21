@@ -75,9 +75,9 @@ function conversationBlock(history, earlierQuestions) {
 }
 
 /** The other chats of the reader's project (chatStore.projectContext), as text. */
-function projectBlock(project, { answerChars = 700 } = {}) {
+function projectBlock(project, { answerChars = 700, gistChars = 0, maxGists = 24 } = {}) {
   if (!project || !project.questions || !project.questions.length) return '';
-  const parts = [`QUESTIONS ASKED IN THE OTHER CHATS OF THIS PROJECT ("${clip(project.name, 80)}"):\n${project.questions.map((q) => `- [chat "${clip(q.chat, 70)}"] ${clip(q.question, 220)}`).join('\n')}`];
+  const parts = [`QUESTIONS ASKED IN THE OTHER CHATS OF THIS PROJECT ("${clip(project.name, 80)}"):\n${project.questions.map((q, i) => `- [chat "${clip(q.chat, 70)}"] ${clip(q.question, 220)}${gistChars && q.gist && i < maxGists ? `\n  Answered in short: ${clip(q.gist, gistChars)}` : ''}`).join('\n')}`];
   if (project.exchanges && project.exchanges.length) {
     parts.push(`THE EXCHANGES CLOSEST TO THE LATEST QUESTION:\n${project.exchanges.map((e) => `Chat "${clip(e.chat, 70)}"\nUser: ${clip(e.question, 400)}\nAssistant: ${clip(plainAnswer(e.answer), answerChars)}`).join('\n\n')}`);
   }

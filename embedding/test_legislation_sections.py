@@ -21,6 +21,13 @@ class Openings(unittest.TestCase):
         self.assertEqual(self.numbers("nothing about cognizance of offences (1) here"), [])
         self.assertEqual(self.numbers("12[900. Something else entirely"), [])
 
+    def test_a_chunk_that_ends_with_the_next_heading(self):
+        text = "the paid-up share capital in the other company or the body corporate.]\n1[19[185. Loans to directors, etc."
+        self.assertEqual([n for _, n in sections.openings(text, "companies_act_chapter_12.htm")], ["185"])
+        text = "comes to another purpose.]\n5. CSR Committees."
+        self.assertIn("5", [n for _, n in sections.openings(text, "ccsrpr_2014.htm")])
+        self.assertEqual([n for _, n in sections.openings("details:\n5. Name of the company.", "ccsrpr_2014.htm")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,6 +210,13 @@ function createChatStore(db, { generateTitle = null } = {}) {
    * What the other chats of the same project hold, for a new question in one of them: the
    * questions asked there (newest chats first) and the exchanges closest to this question.
    */
+  // What an earlier answer came to, in a few lines: the opening of its Summary.
+  function gistOf(answer) {
+    const text = String(answer || '');
+    const summary = text.match(/^##\s*(?:Summary|Overview)\s*\n([\s\S]*?)(?=\n##\s|$(?![\s\S]))/m);
+    return (summary ? summary[1] : text).replace(/\[\d{1,2}\]/g, '').replace(/[*_=#]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 450);
+  }
+
   async function projectContext(projectId, { exceptSession = null, question = '', maxChats = 25, maxExchanges = 4 } = {}) {
     if (!isValidId(projectId)) return null;
     const project = await projects.findOne({ project_id: projectId });
@@ -241,7 +248,7 @@ function createChatStore(db, { generateTitle = null } = {}) {
       .sort((a, b) => b.score - a.score || a.order - b.order || b.at - a.at);
     return {
       name: project.name,
-      questions: [...exchanges].sort((a, b) => a.order - b.order || a.at - b.at).slice(0, 40).map(({ title, question: q }) => ({ chat: title, question: q.slice(0, 300) })),
+      questions: [...exchanges].sort((a, b) => a.order - b.order || a.at - b.at).slice(0, 40).map(({ title, question: q, answer }) => ({ chat: title, question: q.slice(0, 300), gist: gistOf(answer) })),
       exchanges: ranked.slice(0, maxExchanges).map(({ title, question: q, answer }) => ({ chat: title, question: q.slice(0, 600), answer: answer.slice(0, 2500) })),
     };
   }
