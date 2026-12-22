@@ -952,9 +952,9 @@
   }
 
   /**
-   * A click on a source number goes to the entry with the same number in the Sources list. The
-   * sentence it was clicked from is remembered: opening the entry highlights what that sentence
-   * rests on, and "Back to the text" returns to it.
+   * A click on a source number opens that source beside the answer, scrolled to the words the
+   * sentence it was clicked from relies on, and marks the entry with the same number in the
+   * Sources list. Closing the source, or "Back to the text", returns to the sentence.
    */
   function goToSource(index, number, cite) {
     const msgNode = el.thread.querySelector(`.msg[data-index="${index}"]`);
@@ -966,10 +966,8 @@
     const li = item.closest('li');
     void li.offsetWidth; // restart the highlight
     li.classList.add('from-text');
-    li.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    item.focus({ preventScroll: true });
-    // The panel already open beside the answer follows the number.
-    if (!el.panel.hidden) openPanel(index, number, state.citedFrom.claim, item);
+    // Beside the answer the reader keeps their place; on a phone the source covers the screen.
+    openPanel(index, number, state.citedFrom.claim, cite);
   }
   function backToText() {
     const from = state.citedFrom;
