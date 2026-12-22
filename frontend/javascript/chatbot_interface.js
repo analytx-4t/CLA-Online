@@ -1069,7 +1069,7 @@
       const fragment = range.cloneContents();
       fragment.querySelectorAll('.cite').forEach((cite) => cite.remove());
       const text = fragment.textContent.replace(/\s+/g, ' ').replace(/\s+([.,;:])/g, '$1').trim();
-      const sentences = text.split(/(?<=[.?!])\s+(?=[A-Z(“"])/).map((x) => x.trim()).filter(Boolean);
+      const sentences = text.split(/(?<=[.?!])(?<!\b(?:Dr|Mr|Ms|Mrs|v|vs|No|Ltd|Co|Pvt|[A-Z])\.)\s+(?=[A-Z(“"])/).map((x) => x.trim()).filter(Boolean);
       let claim = tailWords(sentences[sentences.length - 1] || text, 320).trim();
       // "It does not require ..." leans on the sentence before it: send both, so the source page
       // can find the words the point rests on.
