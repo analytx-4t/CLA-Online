@@ -503,6 +503,17 @@ const ASKED_FOR = [
 const ASKED_FOR_KEEP = 2;
 const ASKED_FOR_EXTRA_CAP = 2;
 const ASKED_FOR_MIN_SIMILARITY = 0.5;
+// The client expects the books' commentary in the answer beside the law (22 Dec 2026): the
+// closest book passages keep a place when they are on point, however well the Act itself scores.
+const BOOK_KEEP = 2;
+const BOOK_MIN_RELEVANCE = 0.3;
+// A chapter's opening page ("Chapter 7 Company Secretary Contents Page No.") explains nothing.
+const BOOK_MIN_CHARS = 250;
+
+function isBookStub(chunk) {
+  const body = String(chunk.chunk_body || chunk.chunk_text || chunk.content || '').replace(/\s+/g, ' ').trim();
+  return body.length > 0 && (body.length < BOOK_MIN_CHARS || /Bookmark not defined|Contents\s+Page No/i.test(body));
+}
 
 function kindsAskedFor(question) {
   const text = String(question || '');
@@ -583,9 +594,17 @@ function selectContext(ranked, options = {}) {
       .slice(0, ASKED_FOR_KEEP)
       .forEach((c) => guaranteed.add(c));
   }
+  relevant = relevant.filter((c) => c.authority_tier !== 'book' || !isBookStub(c));
+  const books = eligible
+    .filter((c) => c.authority_tier === 'book' && !isBookStub(c)
+      && (calibrated ? c.relevance >= BOOK_MIN_RELEVANCE : (Number(c.score) || 0) >= ASKED_FOR_MIN_SIMILARITY))
+    .sort((a, b) => b.relevance - a.relevance)
+    .slice(0, BOOK_KEEP);
+  stats.booksKept = books.length;
+  books.forEach((c) => guaranteed.add(c));
   if (guaranteed.size) {
     relevant = [...relevant, ...[...guaranteed].filter((c) => !relevant.includes(c))];
-    stats.askedFor = [...asked];
+    if (asked.size) stats.askedFor = [...asked];
   }
   const capOf = (tier) => TIERS[tier].cap + (asked.has(tier) ? ASKED_FOR_EXTRA_CAP : 0);
 

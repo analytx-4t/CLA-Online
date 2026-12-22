@@ -882,6 +882,7 @@
       if (s.edition) parts.push(`${s.edition} edition`);
       if (s.page_label || s.page_number) parts.push(`p. ${s.page_label || s.page_number}`);
     } else {
+      if (s.author) parts.push(`by ${s.author}`);
       if (s.type_label) parts.push(s.type_label);
       if (s.doc_date && formatDate(s.doc_date)) parts.push(formatDate(s.doc_date));
     }

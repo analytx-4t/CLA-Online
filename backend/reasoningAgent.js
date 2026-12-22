@@ -32,7 +32,7 @@
 const fs = require('fs');
 const path = require('path');
 const { settings } = require('./config');
-const { formatContextPassage } = require('./citations');
+const { formatContextPassage, authorOf } = require('./citations');
 const { tierKeyOf, kindsAskedFor } = require('./legalAuthority');
 
 const TOOL_DB = 'Pinecone_Vector_Store_DB';
@@ -184,11 +184,13 @@ R2A. Amendments. A Legislation passage is the consolidated text of the instrumen
 
 R2B. Breadth of authority. The reader expects to see, besides the statute, the case law that interprets the provision, the circulars and notifications that apply it, and the commentary, procedure notes and articles that explain it. Where such a passage bears on the point, use it in the analysis and cite it (a judgment for how the provision is read, a circular for how it is applied, commentary or an article for practice), and search for it (Tool 1 with content_type Caselaws, Circular, Commentary, Procedure or Article) when the first pass has none on a point that should have it. Never take the wording, numbers or thresholds of a provision from secondary material.
 
+R2BA. Commentary by a named author. A book or article passage carries an "Author:" in its heading. The reader wants that author's commentary set beside the law, under the author's name. Where such a passage bears on a point of the answer, give what the author adds to the bare provision (the reason for the rule, how it works in practice, a distinction, a caution, a case the author discusses), and name the author in that same sentence: "Dr. K R Chandratre, in *Legal Doctrines & Principles*, explains that ... [5]." Give the full name and the title in italics the first time, then "Dr. Chandratre". Never write "the book", "the author", "a commentator" or "the commentary" for a person who has a name. Put this commentary at the issue it explains, after the primary law, in as many sentences as it needs and no more; do not collect it in a section of its own or go through the books one by one. Credit an author only with what that author's own passage says, never with the text of the Act or with a court's holding: write "Dr. Chandratre points to *X v. Y* for ...". Many pages quote someone else: where the words you rely on stand in quotation marks in the passage, or it names their origin (a committee or study group report, a judgment, another writer), say whose they are: "Dr. Chandratre quotes the Study Group's report that ...". The Commentary passages (Guide to Companies Act 2013) are CLA's own work and name no author: call that "CLA's *Guide to Companies Act 2013*", and never put a person's name to it. Do not refer to an author as "he" or "she": repeat the name. If an author's view differs from the current Act or Rules, follow the Act and say so.
+
 R2C. Later treatment of cases. Step 5A applies to every case you rely on. A passage may carry a "Later treatment:" line: it says that the case, or a case the passage relies on, was overruled in whole or in part, and by which judgment. Follow it: search for the later judgment (Caselaws) and cite that, and never present the overruled point as the law. A passage without such a line has not been checked: search "[case name] overruled" yourself before the answer rests on it.
 
 R2D. The other chats of the project. When the first message holds "OTHER CHATS OF THIS PROJECT", they are earlier work on the same matter. Use them for the facts of the matter and to keep your answer consistent with what was said there; mention the other chat by its title where that helps the reader. They are never a source of law and have no number: state the law from the numbered passages, and if those show that an earlier answer was wrong or is out of date, say so.
 
-R3. Citing. End every sentence or list item that states law taken from a passage with that passage's number in square brackets, for example "... by special resolution [3]." Cite only the passage that states the point; where two do, write [3][7]. The brackets hold the number and nothing else: never write "[Regulation 3(5), Source 18]", "[Companies Act, 2013, s. 123(3)] [2]", "[Statute]" or any other bracketed reference or weight tag. Every sentence that relies on a passage carries its number, including the last sentence of a paragraph. Never invent a number and never cite a passage you were not given. Cite pinpoint: name the provision itself in the sentence (section, sub-section, rule, regulation, paragraph) rather than the Act as a whole. Do NOT write a Sources section, a list of authorities or a bibliography: the chat shows the numbered sources, each with its pinpoint, under the answer, so any list in the answer only repeats them. A book is a publication by its author: refer to it as "Dr. K R Chandratre, <title>" (the passage header gives the author), never by its file name.
+R3. Citing. End every sentence or list item that states law taken from a passage with that passage's number in square brackets, for example "... by special resolution [3]." Cite only the passage that states the point; where two do, write [3][7]. The brackets hold the number and nothing else: never write "[Regulation 3(5), Source 18]", "[Companies Act, 2013, s. 123(3)] [2]", "[Statute]" or any other bracketed reference or weight tag. Every sentence that relies on a passage carries its number, including the last sentence of a paragraph. Never invent a number and never cite a passage you were not given. Cite pinpoint: name the provision itself in the sentence (section, sub-section, rule, regulation, paragraph) rather than the Act as a whole. Do NOT write a Sources section, a list of authorities or a bibliography: the chat shows the numbered sources, each with its pinpoint, under the answer, so any list in the answer only repeats them. A book or article is named by its author and title as R2BA says (the passage heading gives both), never by its file name.
 
 R4. Format (this replaces the order of items in Part C; the content of each item is unchanged). Do NOT write a "Position" line and do NOT write a "Route map": they add nothing to the analysis. Write, in this order:
   "## Summary": the short answer in one to three sentences; the first sentence answers the question directly with the key condition.
@@ -360,15 +362,28 @@ function onPointSources(openingPlaced) {
   const scoreOf = (p) => Number(p.relevance ?? p.backend_relevance_score) || 0;
   const top = openingPlaced.reduce((max, { passage }) => Math.max(max, scoreOf(passage)), 0);
   const lines = openingPlaced
-    .filter(({ passage }) => ON_POINT_KINDS[tierKeyOf(passage)] && scoreOf(passage) >= Math.max(0.4, top * 0.7))
-    .map(({ number, passage }) => `- [${number}] ${ON_POINT_KINDS[tierKeyOf(passage)]}: ${passage.doc_title || passage.law_title || 'Untitled'}`);
+    // A book passage reaches the first pass only when it is on point (legalAuthority.js, BOOK_KEEP).
+    .filter(({ passage }) => ON_POINT_KINDS[tierKeyOf(passage)] && (tierKeyOf(passage) === 'book' ? scoreOf(passage) >= 0.3 : scoreOf(passage) >= Math.max(0.4, top * 0.7)))
+    .map(({ number, passage }) => `- [${number}] ${ON_POINT_KINDS[tierKeyOf(passage)]}: ${passage.doc_title || passage.law_title || 'Untitled'}${authorOf(passage) ? `, by ${authorOf(passage)}` : ''}`);
   if (!lines.length) return '';
-  return `ALSO ON POINT, BESIDES THE STATUTE (see R2B):\n${lines.join('\n')}\nRead each of these before you write. Where one confirms, explains or applies a point in your answer, or sets out a practical step, say what it adds and cite it at that sentence beside the primary law, for example "... by special resolution [1][10]." Leave out any that does not bear on the question, and never cite one for something it does not say.`;
+  return `ALSO ON POINT, BESIDES THE STATUTE (see R2B):\n${lines.join('\n')}\nRead each of these before you write. Where one confirms, explains or applies a point in your answer, or sets out a practical step, say what it adds and cite it at that sentence beside the primary law, for example "... by special resolution [1][10]." Where a person wrote it, the sentence names that person (R2BA). Leave out any that does not bear on the question, and never cite one for something it does not say.`;
+}
+
+/**
+ * The first-pass passages written by a named person, and that the answer is expected to carry
+ * their commentary. Listed last and apart: among the other sources they were read and left out.
+ */
+function authoredCommentary(openingPlaced) {
+  const lines = openingPlaced
+    .filter(({ passage }) => tierKeyOf(passage) === 'book' && authorOf(passage))
+    .map(({ number, passage }) => `- [${number}] ${authorOf(passage)}, *${passage.doc_title || 'Untitled'}*`);
+  if (!lines.length) return '';
+  return `COMMENTARY BY NAMED AUTHORS (see R2BA):\n${lines.join('\n')}\nThe reader expects the author's commentary beside the law. In the Analysis, at the issue it explains, give in one to three sentences what the most useful of these passages adds to the statute and the cases, naming the author and the title in the sentence and citing its number. This holds also where the Act or a judgment already settles the point. Leave it out only if none of these passages is about the question.`;
 }
 
 // What to do with the kind of source the question names.
 const ASKED_FOR_GUIDANCE = {
-  commentary: 'The question asks for the COMMENTARY. Set out what the commentary and book passages explain (the purpose of the provision, how its parts work, the points and cases they discuss), citing them at each sentence, with the statute beside them for the text of the law. Do not answer from the statute alone. If the passages below hold only part of the commentary, search for the rest (Commentary, then the books).',
+  commentary: 'The question asks for the COMMENTARY. Set out what the commentary and book passages explain (the purpose of the provision, how its parts work, the points and cases they discuss), naming whose commentary it is each time (R2BA: "Dr. K R Chandratre explains ...", "CLA\'s *Guide to Companies Act 2013* notes ...") and citing them at each sentence, with the statute beside them for the text of the law. Do not answer from the statute alone. If the passages below hold only part of the commentary, search for the rest (Commentary, then the books).',
   procedure: 'The question asks for a PROCEDURE. Give the steps in the order they are taken, as a numbered list: each step with what is done and by whom, the provision, the approval or resolution, the form and the time limit, citing the passage for each. Start from the CLA procedure notes below (they name the provisions the procedure runs under and hold the draft resolutions) and take the steps from the Act and Rules; search for the form, the time limit or the rule that a step still lacks (Procedure, Legislation, then the books). The reader expects to find CLA\'s own procedure note among the sources: at the step it belongs to, say what the note provides (the provisions it lists for this procedure, or the draft Board or members\' resolution it holds) and cite its number there. Leave out only a note on a different procedure.',
 };
 
@@ -381,7 +396,7 @@ function askedForSources(question, openingPlaced) {
     const kinds = kind === 'commentary' ? ['commentary', 'book'] : [kind];
     const lines = openingPlaced
       .filter(({ passage }) => kinds.includes(tierKeyOf(passage)))
-      .map(({ number, passage }) => `- [${number}] ${ON_POINT_KINDS[tierKeyOf(passage)]}: ${passage.doc_title || passage.law_title || 'Untitled'}`);
+      .map(({ number, passage }) => `- [${number}] ${ON_POINT_KINDS[tierKeyOf(passage)]}: ${passage.doc_title || passage.law_title || 'Untitled'}${authorOf(passage) ? `, by ${authorOf(passage)}` : ''}`);
     parts.push(`${guidance}${lines.length ? `\n${lines.join('\n')}` : ''}`);
   }
   return parts.join('\n\n');
@@ -412,6 +427,8 @@ function buildOpeningMessage({ question, standaloneQuestion, expansion, openingP
   if (onPoint) parts.push(onPoint);
   const askedFor = catalogueListing ? '' : askedForSources(standaloneQuestion || question, openingPlaced);
   if (askedFor) parts.push(askedFor);
+  const authored = catalogueListing ? '' : authoredCommentary(openingPlaced);
+  if (authored) parts.push(authored);
   if (attachmentContext) {
     parts.push(`ATTACHED DOCUMENT CONTEXT (the user's own material; see R6):\n${attachmentContext}`);
   }

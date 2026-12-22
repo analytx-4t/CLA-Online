@@ -62,6 +62,7 @@ Keep:
 - The first sentence of the Summary as it is.
 - Each statutory definition with its provision number, and for each defined term the statement that certain persons or things are deemed to fall within it (you may shorten the list of them, not drop the point).
 - Citation markers ([Source 3], [3]) exactly as written on every sentence that states law. Do not invent or renumber a marker.
+- The name of the author wherever a view or explanation is credited to one ("Dr. K R Chandratre explains ...").
 - ==highlight== marks and the closing line about legal research.
 Do not add anything: no fact, provision number, figure, case name or opinion that is not already in the answer.
 Return only the shortened answer.`;

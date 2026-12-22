@@ -510,6 +510,7 @@ def as_search_result(doc, score, database_source="Pinecone_DB"):
     }
     result = dict(doc)
     result.update({
+        "author": _catalogue_author(doc["source_table"], doc["record_id"], doc["file_name"], doc["doc_title"]),
         "subject": doc["subject"] or doc["doc_title"],
         "filename": doc["file_name"],
         "score": float(score),
@@ -610,6 +611,13 @@ def book_citation_parts(file_name, page_no, fallback_title=None):
 
 # ---------- PINECONE UNSTRUCTURED BOOKS SEARCH ----------
 
+def is_book_stub(text):
+    """True for a chapter's opening page ("Chapter 7 Company Secretary Contents Page No."): it
+    matches the topic closely and explains nothing."""
+    body = re.sub(r"\s+", " ", str(text or "")).strip()
+    return len(body) < 250 or bool(re.search(r"Bookmark not defined|Contents\s+Page No", body, re.IGNORECASE))
+
+
 def search_pinecone_books(query_vec, top_k=8):
     """
     Retrieve top-K chunks from Pinecone unstructured books index ('cla-online').
@@ -637,7 +645,7 @@ def search_pinecone_books(query_vec, top_k=8):
             raw_book_name = meta.get("book_name") or meta.get("file_name") or "CLA Reference Book"
             file_name = meta.get("file_name") or (f"{raw_book_name}.pdf" if not str(raw_book_name).endswith(".pdf") else str(raw_book_name))
             page_no = meta.get("page_number") or meta.get("page_no") or 1
-            if is_book_list_page(file_name, page_no):
+            if is_book_list_page(file_name, page_no) or is_book_stub(meta.get("raw_text") or split_chunk_header(chunk_text)[1]):
                 continue
             book_name, author, edition, page_label = book_citation_parts(file_name, _as_int(page_no), raw_book_name)
             section_label = meta.get("section_label") or meta.get("source") or f"Page {page_no}"

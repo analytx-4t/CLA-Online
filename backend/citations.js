@@ -117,6 +117,29 @@ function bookSourceTitle(r) {
   return r.author ? `Publication by ${r.author} titled “${title}”` : title;
 }
 
+// The person who wrote a book, article or expert answer, as the reader should see the name
+// ("P M BAKSHI" -> "P M Bakshi"). Null for everything else: CLA's own commentary (the Guide to
+// the Companies Act) and procedure notes are editorial and name nobody.
+function authorOf(r) {
+  if (!r || !r.author) return null;
+  if (!isBookResult(r) && !/article|query/i.test(String(r.source_table || ''))) return null;
+  const name = collapseWhitespace(repairLostCharacters(r.author));
+  if (!/\p{L}{2}/u.test(name)) return null;
+  if (name !== name.toUpperCase()) return name;
+  return name.toLowerCase().replace(/(^|[\s.'-])(\p{L})/gu, (_, sep, letter) => sep + letter.toUpperCase());
+}
+
+// The surname of each person in an author line ("Aditya Gupta, Varun Mansinghka").
+function authorSurnames(r) {
+  return String(authorOf(r) || '').split(/\s*(?:,|&|\band\b)\s*/i)
+    .map((name) => name.trim().split(/\s+/).pop())
+    .filter((name) => name && name.replace(/[^\p{L}]/gu, '').length >= 3);
+}
+
+function namesAuthor(text, r) {
+  return authorSurnames(r).some((surname) => new RegExp(`(?<!\\p{L})${surname.replace(/[^\p{L}\p{N}]/gu, '\\$&')}(?!\\p{L})`, 'iu').test(String(text || '')));
+}
+
 function isLegislation(r) {
   return /legis/i.test(String((r && r.source_table) || ''));
 }
@@ -317,6 +340,7 @@ function buildContextBlock(results) {
  */
 function formatContextPassage(r, number) {
   const parts = [`[Source ${number}]`, `Type: ${sourceTypeLabel(r.source_table, isBookResult(r))}`, `Title: "${displayTitle(r)}"`];
+  if (authorOf(r)) parts.push(`Author: ${authorOf(r)}`);
   if (r.provision_ref) parts.push(`Provision: ${r.provision_ref}`);
   if (r.sections && !/^(general|\d+)$/i.test(String(r.sections).trim())) parts.push(`Sections: ${collapseWhitespace(r.sections)}`);
   if (isBookResult(r) && (r.page_number || r.parent_id)) parts.push(`Page: ${r.page_number || r.parent_id}`);
@@ -793,9 +817,91 @@ function buildSource(group, number) {
     currency_note: lead.currency_note || null,
     instrument_year: lead.instrument_year || null,
     last_amended: lead.last_amended || null,
-    author: lead.author || null,
+    author: authorOf(lead) || lead.author || null,
     score: Number(group.relevance.toFixed(4)),
   };
+}
+
+// "... were observed." + credit -> "... were observed (credit)."
+function withCredit(segment, credit) {
+  const closing = (segment.match(/[.;:,]+$/) || [''])[0];
+  return `${segment.slice(0, segment.length - closing.length)} (${credit})${closing}`;
+}
+
+/**
+ * A sentence that names an author together with a title must cite that work. Where its number
+ * leads to another work by the same person (an article instead of the book), the title is
+ * corrected to the one cited.
+ */
+function matchCreditedTitles(answer, sources = [], chunks = []) {
+  const titleOf = (s) => (isBookResult(s) ? cleanBookTitle(s.book_title || s.doc_title || s.title) : collapseWhitespace(s.title || s.doc_title));
+  const known = [...sources, ...chunks].filter(authorOf);
+  let text = String(answer || '');
+  for (const claim of locateCitedSentences(text).reverse()) {
+    const cited = claim.numbers.map((n) => sources.find((s) => s.number === n)).filter((s) => s && authorOf(s));
+    if (!cited.length) continue;
+    const sentence = text.slice(claim.start, claim.markerStart);
+    const fixed = sentence.replace(/\*([^*\n]{4,200})\*/g, (all, title) => {
+      const same = (s) => titleOf(s).toLowerCase() === title.trim().toLowerCase();
+      const wrong = known.find(same);
+      if (!wrong || cited.some(same)) return all;
+      const right = cited.find((s) => authorOf(s) === authorOf(wrong) && namesAuthor(sentence, s));
+      return right ? `*${titleOf(right)}*` : all;
+    });
+    if (fixed !== sentence) text = text.slice(0, claim.start) + fixed + text.slice(claim.markerStart);
+  }
+  return text;
+}
+
+/**
+ * Commentary is shown with the name of the person who wrote it (client, 22 Dec 2026). The answer
+ * model is told to name the author in the sentence; where it did not, the first citation of
+ * each book or article gets the name here: "... on inquiry (Dr. K R Chandratre, *Legal Doctrines
+ * & Principles*). [5]". "see also" where the sentence rests on other sources as well, so that
+ * the wording of an Act or a judgment is never credited to the author. A later paragraph or list
+ * item that rests on the author alone and does not say so gets the name only.
+ */
+function nameAuthors(answer, sources = []) {
+  const byNumber = new Map(sources.map((s) => [s.number, s]));
+  const workOf = (s) => `${authorOf(s)}|${s.book_title || s.title}`;
+  const named = new Set();
+  let earlier = '';
+  return String(answer || '').split('\n').map((line) => {
+    const above = earlier;
+    earlier += `${line}\n`;
+    if (/^\s*(?:#{1,6}\s|\|)/.test(line)) return line;
+    let out = '';
+    let cursor = 0;
+    for (const match of line.matchAll(/[ \t]*(?:\[\d{1,2}\][ \t]*)+/g)) {
+      const cited = [...match[0].matchAll(/\d{1,2}/g)].map((m) => byNumber.get(Number(m[0]))).filter(Boolean);
+      const alone = cited.length > 0 && cited.every((s) => authorOf(s));
+      const before = line.slice(0, match.index);
+      const written = cited.filter((s) => authorOf(s) && !named.has(workOf(s)));
+      if (!written.length) {
+        if (alone && !namesAuthor(line, cited[0]) && !out) {
+          out += withCredit(line.slice(cursor, match.index), [...new Set(cited.map(authorOf))].join('; '));
+          cursor = match.index;
+        }
+        continue;
+      }
+      const fresh = [];
+      for (const s of written) {
+        if (named.has(workOf(s))) continue;
+        named.add(workOf(s));
+        // Named already in the writer's own words: in this paragraph, or above with the title.
+        if (!namesAuthor(before, s) && !(above.includes(s.book_title || s.title) && namesAuthor(above, s))) fresh.push(s);
+      }
+      if (!fresh.length) continue;
+      const credits = [];
+      for (const author of new Set(fresh.map(authorOf))) {
+        const titles = fresh.filter((s) => authorOf(s) === author).map((s) => `*${String(s.book_title || s.title).replace(/\*/g, '')}*`);
+        credits.push(`${author}, ${titles.join(' and ')}`);
+      }
+      out += withCredit(line.slice(cursor, match.index), `${alone ? '' : 'see also '}${credits.join('; ')}`);
+      cursor = match.index;
+    }
+    return out + line.slice(cursor);
+  }).join('\n');
 }
 
 /**
@@ -915,6 +1021,7 @@ function finalizeAnswer(answerText, results = [], { keepSourcesSection = false, 
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
+  if (markerPlan.length) answer = nameAuthors(matchCreditedTitles(answer, sources, chunks), sources);
   answer = withCurrentDisclaimer(answer);
 
   stats.cited = sources.length;
@@ -1032,4 +1139,8 @@ module.exports = {
   splitSentences,
   locateCitedSentences,
   finalizeAnswer,
+  nameAuthors,
+  matchCreditedTitles,
+  authorOf,
+  namesAuthor,
 };

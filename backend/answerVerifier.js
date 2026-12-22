@@ -20,7 +20,7 @@
  * planVerification() and applyVerification() are pure; verifyAnswer() adds the model call.
  */
 
-const { locateCitedSentences, splitSentences, chunkBody, displayTitle, sourceTypeLabel, supportTokens, supportScore } = require('./citations');
+const { locateCitedSentences, splitSentences, chunkBody, displayTitle, sourceTypeLabel, authorOf, namesAuthor, supportTokens, supportScore } = require('./citations');
 const { digitsIn, figuresIn, statesFigure } = require('./legalFigures');
 
 const VERDICTS = ['SUPPORTED', 'WRONG_SOURCE', 'UNSUPPORTED', 'NOT_CURRENT', 'NOT_AUTHORITY'];
@@ -47,12 +47,13 @@ Then give ONE verdict:
 - WRONG_SOURCE: a statement of source that no cited passage states but another passage does. In "sources" list the passage(s) that do.
 - UNSUPPORTED: a statement of source that no passage states, or that the passages state differently (a different number, threshold, time limit, provision number, or a list item the passage does not contain); or reasoning that contradicts a passage, or that depends on a rule, number, provision or category found in no passage.
 - NOT_CURRENT: the claim presents something as the law today, but the only passages stating it carry a Currency line marking them as about a replaced instrument or as pre-dating the governing one; or it rests on an article, book, commentary or regulator paper while a primary-law passage states the point differently (for example a different period or threshold in a later amendment).
-- NOT_AUTHORITY: the claim states a rule, test or holding as settled law, but the only passages bearing it out are of type Article, Book, Commentary, Expert query, or a regulator paper (a consultation paper, discussion paper, committee report, press release or guidance note: see the Authority line), and the sentence does not say that this is what such a paper or author proposes or suggests. A sentence that openly attributes the view ("a SEBI discussion paper proposed that ...", "commentary suggests ...") is SUPPORTED.
+- NOT_AUTHORITY: the claim states a rule, test or holding as settled law, but the only passages bearing it out are of type Article, Book, Commentary, Expert query, or a regulator paper (a consultation paper, discussion paper, committee report, press release or guidance note: see the Authority line), and the sentence does not say that this is what such a paper or author proposes or suggests. A sentence that openly attributes the view ("a SEBI discussion paper proposed that ...", "commentary suggests ...", "Dr. K R Chandratre explains that ...") is SUPPORTED when a passage of that paper or author says so.
 
 Rules:
 1. Be strict with statements of source. A passage on the same topic that does not state the claim does not support it. A provision number, percentage, amount, period or list in the claim must appear in the passage.
 2. Be fair to reasoning. A conclusion, an application of a definition to the question, or a sentence explaining how two provisions relate is SUPPORTED when it is consistent with the passages, even though no passage says it in those words. When unsure about reasoning, choose SUPPORTED.
 3. A claim about what a provision or definition says should cite the primary-law passage (type Legislation, Notification or Circular) when one states it: put that passage first in "sources", and leave out an article or paper that merely repeats it. A Book, Commentary or Procedure passage that states or explains the same point stays in "sources" after the primary-law passage. A sentence that says what a procedure note, commentary or book provides ("the CLA procedure note holds a draft resolution") has that passage in "sources".
+3A. A sentence that credits a view to a named author ("Dr. K R Chandratre explains that ...") needs a passage whose "Author" is that person and which says it: list that passage in "sources". If only another passage says it, or that author's passages do not, the verdict is UNSUPPORTED. If the passage only quotes the words from someone else (a report, a judgment) and the sentence presents them as the author's own view, the verdict is UNSUPPORTED; "Dr. X quotes the report that ..." is SUPPORTED.
 4. A claim that a class of persons is a "category", "type" or "sub-set" of a statutorily defined term is UNSUPPORTED unless the statutory definition itself lists that class. The opposite claim (that such a class is a compliance category and falls within the definition only if a limb is met) is reasoning and is SUPPORTED when the definition does not list the class.
 5. Where two passages give different figures for the same thing and one is a later amendment or newer primary text, a claim using the older figure as the current position is NOT_CURRENT.
 5B. Wording a passage itself says was replaced is not support: the quoted words in "for the words 'X', the words 'Y' shall be substituted", and anything after "prior to substitution it read as". A claim that states X, or the earlier wording, as the law now is NOT_CURRENT. A claim may combine the current text of the instrument with a later amendment only by applying the amendment to that text (the amended words replace the old ones), never by stating both versions as if both applied.
@@ -65,7 +66,7 @@ Reply with JSON only, no prose and no code fence:
 
 function passageBlock(results) {
   return (results || []).map((r, idx) => {
-    const lines = [`[${idx + 1}] Type: ${sourceTypeLabel(r.source_table, Boolean(r.is_book))} | Title: "${displayTitle(r)}"${r.provision_ref ? ` | Provision: ${r.provision_ref}` : ''}`];
+    const lines = [`[${idx + 1}] Type: ${sourceTypeLabel(r.source_table, Boolean(r.is_book))} | Title: "${displayTitle(r)}"${authorOf(r) ? ` | Author: ${authorOf(r)}` : ''}${r.provision_ref ? ` | Provision: ${r.provision_ref}` : ''}`];
     if (r.authority_label) lines.push(`Authority: ${r.authority_label}`);
     if (r.currency_note) lines.push(`Currency: ${r.currency_note}`);
     lines.push(`Text: ${chunkBody(r).replace(/\s+/g, ' ').trim().slice(0, MAX_PASSAGE_CHARS)}`);
@@ -89,7 +90,8 @@ const MIN_UNCITED_SENTENCE_CHARS = 40;
  * a time limit) but carry no citation. They are checked like cited ones: a claim nobody
  * attributed to a source is the one most likely to have come from outside the sources.
  */
-function locateUncitedStatements(answer) {
+function locateUncitedStatements(answer, results = []) {
+  const written = (results || []).filter(authorOf);
   const located = [];
   let offset = 0;
   for (const line of String(answer || '').split('\n')) {
@@ -104,7 +106,8 @@ function locateUncitedStatements(answer) {
       const end = position + sentence.trimEnd().length;
       position += sentence.length;
       const text = sentence.trim();
-      if (text.length < MIN_UNCITED_SENTENCE_CHARS || ANY_MARKER_RE.test(text) || !LEGAL_SPECIFIC_RE.test(text)) continue;
+      if (text.length < MIN_UNCITED_SENTENCE_CHARS || ANY_MARKER_RE.test(text)) continue;
+      if (!LEGAL_SPECIFIC_RE.test(text) && !written.some((r) => namesAuthor(text, r))) continue;
       const closing = (text.match(/(?:==)?[.?!]["\u201d)]*$/) || [''])[0];
       located.push({
         start,
@@ -126,7 +129,7 @@ function planVerification(answer, results) {
   const cited = locateCitedSentences(answer)
     .map((claim) => ({ ...claim, numbers: claim.numbers.filter((n) => n >= 1 && n <= passageCount) }))
     .filter((claim) => claim.numbers.length > 0 && claim.sentence.length >= 20);
-  const claims = [...cited, ...locateUncitedStatements(answer)]
+  const claims = [...cited, ...locateUncitedStatements(answer, results)]
     .sort((a, b) => a.start - b.start)
     .slice(0, MAX_CLAIMS)
     .map((claim, index) => ({ ...claim, id: index + 1 }));
@@ -284,9 +287,12 @@ function applyVerification(answer, verdicts, results = []) {
   const NAMED_KINDS = [['procedure', /\bprocedure note/i], ['commentary', /\b(?:commentary|the guide)\b/i], ['book', /\bbook\b/i]];
   const withNamedKind = (claim, numbers) => {
     const out = [...numbers];
-    for (const [kind, re] of NAMED_KINDS) {
-      if (!re.test(claim.sentence)) continue;
-      const ofKind = (n) => { const r = (results || [])[n - 1]; return !!r && (r.authority_tier === kind || (kind === 'book' && r.is_book)); };
+    const named = NAMED_KINDS.filter(([, re]) => re.test(claim.sentence))
+      .map(([kind]) => (r) => r.authority_tier === kind || (kind === 'book' && r.is_book));
+    // "Dr. K R Chandratre explains ...": a passage by that author.
+    if ((results || []).some((r) => namesAuthor(claim.sentence, r))) named.push((r) => namesAuthor(claim.sentence, r));
+    for (const matches of named) {
+      const ofKind = (n) => { const r = (results || [])[n - 1]; return !!r && matches(r); };
       if (out.some(ofKind)) continue;
       const drafted = (claim.numbers || []).filter(ofKind);
       if (drafted.length) { out.push(...drafted); continue; }

@@ -88,6 +88,7 @@ function sourceLine(source) {
     if (source.edition) parts.push(`${source.edition} edition`);
     if (source.page_label || source.page_number) parts.push(`p. ${source.page_label || source.page_number}`);
   } else {
+    if (source.author) parts.push(`by ${source.author}`);
     if (source.type_label) parts.push(source.type_label);
     if (source.doc_date) parts.push(String(source.doc_date).slice(0, 10));
   }
@@ -267,4 +268,4 @@ function exportFileName(question, extension) {
   return `${base}.${extension}`;
 }
 
-module.exports = { answerToDocx, answerToPrintHtml, answerBlocks, inlineRuns, exportFileName, chatToPlainText };
+module.exports = { sourceLine, answerToDocx, answerToPrintHtml, answerBlocks, inlineRuns, exportFileName, chatToPlainText };
